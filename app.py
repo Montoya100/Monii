@@ -1,859 +1,2356 @@
+import base64
+import os
+import re
+import time
+import threading
+import requests
+import json
+import unicodedata
 import streamlit as st
 import streamlit.components.v1 as components
+from datetime import datetime, timezone
+import zoneinfo
 
-st.set_page_config(page_title="Nuestra Historia", page_icon="👾", layout="centered")
+# ==========================================
+# 0. PERSISTENCIA DE CONFIGURACIÓN Y ESTADO OPERATIVO (JSON)
+# ==========================================
+CONFIG_FILE = "config_sistema.json"
+ESTADO_OPERATIVO_FILE = "estado_operativo.json"
+TODOS_LOS_DIAS_SEMANA = ["LUNES", "MARTES", "MIÉRCOLES", "JUEVES", "VIERNES", "SÁBADO", "DOMINGO"]
+TZ_MEXICO = zoneinfo.ZoneInfo("America/Mexico_City")
 
-# --- PERSONALIZA AQUÍ TUS DATOS ---
-NOMBRE_JUGADOR_1 = "Joel"
-NOMBRE_JUGADOR_2 = "Mónica"
-PREGUNTA_QUIZ = "¿En qué mes fue nuestra primera salida?"
-OPCIONES_QUIZ = ["Febrero", "Noviembre", "Octubre", "Diciembre"]
-RESPUESTA_CORRECTA = "Noviembre"
-RECUERDO_TEXTO = "Ese día supe que quería pasar todos mis niveles contigo."
-URL_FOTO = "https://raw.githubusercontent.com/Montoya100/Monii/main/image.jpg"
-CARTA_FINAL = (
-    "Gracias por ser mi mejor equipo en esta aventura. "
-    "No importa qué tan difícil se ponga el juego, siempre te elijo como mi persona favorita."
+ABREV_DIAS = {
+    "LUNES": "LUN",
+    "MARTES": "MAR",
+    "MIÉRCOLES": "MIÉ",
+    "JUEVES": "JUE",
+    "VIERNES": "VIE",
+    "SÁBADO": "SÁB",
+    "DOMINGO": "DOM",
+}
+
+ESTILOS_DIAS = {
+    "LUNES": ("#2563eb", "#60a5fa"),
+    "MARTES": ("#0d9488", "#2dd4bf"),
+    "MIÉRCOLES": ("#0284c7", "#38bdf8"),
+    "JUEVES": ("#7c3aed", "#c084fc"),
+    "VIERNES": ("#d97706", "#fbbf24"),
+    "SÁBADO": ("#db2777", "#f472b6"),
+    "DOMINGO": ("#4f46e5", "#818cf8"),
+}
+
+def cargar_configuracion_sistema():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if "dias_entrega_activos" not in data or not data["dias_entrega_activos"]:
+                    data["dias_entrega_activos"] = ["MIÉRCOLES", "JUEVES", "VIERNES"]
+                if "sonido_nuevo_ticket" not in data:
+                    data["sonido_nuevo_ticket"] = True
+                return data
+        except Exception:
+            pass
+    return {
+        "colaboradores": ["XOCHITL", "WENDY", "MONICA", "SOCORRO", "MARIA", "FATIMA", "MELISSA"],
+        "num_columnas": 6,
+        "dias_entrega_activos": ["MIÉRCOLES", "JUEVES", "VIERNES"],
+        "sonido_nuevo_ticket": True
+    }
+
+def guardar_configuracion_sistema(data):
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
+    except Exception:
+        pass
+
+def cargar_estado_operativo_disco():
+    if os.path.exists(ESTADO_OPERATIVO_FILE):
+        try:
+            with open(ESTADO_OPERATIVO_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+def guardar_estado_operativo_disco(estado):
+    lock = estado.get("_lock")
+    if lock:
+        lock.acquire()
+    try:
+        corte_utc = estado.get("hora_corte_utc")
+        corte_iso = corte_utc.isoformat() if isinstance(corte_utc, datetime) else None
+        payload = {
+            "completados": list(estado.get("completados", set())),
+            "cantidades_al_completar": estado.get("cantidades_al_completar", {}),
+            "notas_tablero": estado.get("notas_tablero", []),
+            "productos_manuales_global": estado.get("productos_manuales_global", {}),
+            "tickets_manuales": estado.get("tickets_manuales", []),
+            "tickets_fijados": list(estado.get("tickets_fijados", set())),
+            "asignaciones_productos": estado.get("asignaciones_productos", {}),
+            "urgentes_activos": list(estado.get("urgentes_activos", set())),
+            "tickets_completados_items": list(estado.get("tickets_completados_items", set())),
+            "titulos_personalizados_tickets": estado.get("titulos_personalizados_tickets", {}),
+            "notas_personalizadas_tickets": estado.get("notas_personalizadas_tickets", {}),
+            "dias_entrega_tickets": estado.get("dias_entrega_tickets", {}),
+            "tipos_entrega_tickets": estado.get("tipos_entrega_tickets", {}),
+            "hora_corte_utc_iso": corte_iso,
+            "candado_corte_activo": estado.get("candado_corte_activo", False),
+            "descartar_celebracion": estado.get("descartar_celebracion", False),
+            "descartar_celebracion_tickets": estado.get("descartar_celebracion_tickets", False),
+            "tiempos_creacion_manual": estado.get("tiempos_creacion_manual", {}),
+            "cantidades_previas_productos": estado.get("cantidades_previas_productos", {})
+        }
+        tmp_file = f"{ESTADO_OPERATIVO_FILE}.tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, ESTADO_OPERATIVO_FILE)
+    except Exception:
+        pass
+    finally:
+        if lock:
+            lock.release()
+
+config_guardada = cargar_configuracion_sistema()
+
+# ==========================================
+# 1. CONFIGURACIÓN DE PÁGINA Y FAVICON
+# ==========================================
+st.set_page_config(
+    page_title="Tablero Mostacho", 
+    page_icon="logo.png" if os.path.exists("logo.png") else "⚡",
+    layout="wide",
+    initial_sidebar_state="collapsed"
 )
-PREGUNTA_PRINCIPAL = "¿Te gustaría ir a Honey conmigo?"
-PREGUNTA_DETALLE = "(Cascadas, bosque, puentes colgantes y muchas risas)"
-# ----------------------------------
 
-# Estilo Retro Pixel Art + Limpieza total de UI + Sin scroll
+LOYVERSE_TOKEN = st.secrets.get("LOYVERSE_TOKEN", "13d9288fbc264fb88a8112094407486a")
+HEADERS_LOYVERSE = {
+    "Authorization": f"Bearer {LOYVERSE_TOKEN}",
+    "Content-Type": "application/json",
+}
+
+def obtener_base64_imagen(ruta_imagen):
+    if os.path.exists(ruta_imagen):
+        with open(ruta_imagen, "rb") as image_file:
+            encoded_string = base64.b64encode(image_file.read()).decode()
+            return f"data:image/png;base64,{encoded_string}"
+    return "https://via.placeholder.com/150/ff4b4b/ffffff?text=LOGO"
+
+LOGO_URL = obtener_base64_imagen("logo.png")
+
+# ==========================================
+# 2. ESTADO GLOBAL COMPARTIDO Y PERSISTENTE
+# ==========================================
+@st.cache_resource
+def obtener_estado_global():
+    op = cargar_estado_operativo_disco()
+    ahora_mx_init = datetime.now(TZ_MEXICO)
+    corte_default = ahora_mx_init.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    corte_iso = op.get("hora_corte_utc_iso")
+    if corte_iso:
+        try:
+            dt_loaded = datetime.fromisoformat(corte_iso)
+            if dt_loaded.tzinfo is None:
+                dt_loaded = dt_loaded.replace(tzinfo=timezone.utc)
+            corte_default = dt_loaded.astimezone(timezone.utc)
+        except Exception:
+            pass
+
+    return {
+        "_lock": threading.Lock(),
+        "completados": set(op.get("completados", [])),
+        "cantidades_al_completar": op.get("cantidades_al_completar", {}),
+        "notas_tablero": op.get("notas_tablero", []),          
+        "productos_manuales_global": op.get("productos_manuales_global", {}),  
+        "tickets_manuales": op.get("tickets_manuales", []),
+        "tickets_fijados": set(op.get("tickets_fijados", [])),
+        "colaboradores": config_guardada.get("colaboradores", ["COLABORADOR 1", "COLABORADOR 2", "COLABORADOR 3", "COLABORADOR 4", "COLABORADOR 5", "COLABORADOR 6"]),
+        "num_columnas": config_guardada.get("num_columnas", 5),
+        "dias_entrega_activos": config_guardada.get("dias_entrega_activos", ["MIÉRCOLES", "JUEVES", "VIERNES"]),
+        "sonido_nuevo_ticket": config_guardada.get("sonido_nuevo_ticket", True),
+        "asignaciones_productos": op.get("asignaciones_productos", {}), 
+        "urgentes_activos": set(op.get("urgentes_activos", [])),    
+        "tickets_completados_items": set(op.get("tickets_completados_items", [])), 
+        "titulos_personalizados_tickets": op.get("titulos_personalizados_tickets", {}),
+        "notas_personalizadas_tickets": op.get("notas_personalizadas_tickets", {}),
+        "dias_entrega_tickets": op.get("dias_entrega_tickets", {}),
+        "tipos_entrega_tickets": op.get("tipos_entrega_tickets", {}),
+        "hora_corte_utc": corte_default,
+        "candado_corte_activo": op.get("candado_corte_activo", False),
+        "respaldo": None,
+        "descartar_celebracion": op.get("descartar_celebracion", False),
+        "descartar_celebracion_tickets": op.get("descartar_celebracion_tickets", False),
+        "tiempos_creacion_manual": op.get("tiempos_creacion_manual", {}),
+        "cantidades_previas_productos": op.get("cantidades_previas_productos", {}), 
+        "ids_recibos_conocidos": None,
+        "ultimo_ping_sonido_id": 0,
+        "version_sync": 0
+    }
+
+estado_global = obtener_estado_global()
+for k_def, v_def in [
+    ("_lock", threading.Lock()),
+    ("tickets_manuales", []),
+    ("tickets_fijados", set()),
+    ("tipos_entrega_tickets", {}),
+    ("notas_personalizadas_tickets", {}),
+    ("descartar_celebracion_tickets", False),
+    ("sonido_nuevo_ticket", config_guardada.get("sonido_nuevo_ticket", True)),
+    ("ids_recibos_conocidos", None),
+    ("ultimo_ping_sonido_id", 0),
+]:
+    if k_def not in estado_global:
+        estado_global[k_def] = v_def
+
+if "vista_local" not in st.session_state:
+    st.session_state.vista_local = "TABLERO"
+if "ultimo_sonido_reproducido_local" not in st.session_state:
+    st.session_state.ultimo_sonido_reproducido_local = estado_global.get("ultimo_ping_sonido_id", 0)
+
+def disparar_sync(guardar_disco=True):
+    estado_global["version_sync"] += 1
+    if guardar_disco:
+        guardar_estado_operativo_disco(estado_global)
+
+def obtener_clave_unica_ticket(recibo, idx_fallback):
+    if recibo.get("id"):
+        return str(recibo["id"])
+    if recibo.get("receipt_number"):
+        return f"num_{recibo['receipt_number']}"
+    return f"idx_{idx_fallback}"
+
+def parsear_fecha_recibo_utc(recibo):
+    for campo in ("created_at", "receipt_date"):
+        fecha_str = recibo.get(campo)
+        if not fecha_str:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(fecha_str).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            continue
+    return None
+
+def parsear_lineas_productos_manuales(texto_lineas):
+    items = []
+    for raw_line in texto_lineas.splitlines():
+        linea = raw_line.strip()
+        if not linea:
+            continue
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*[xX*]?\s+(.+)$", linea)
+        if m:
+            cant = float(m.group(1))
+            cant = int(cant) if cant.is_integer() else cant
+            nombre = m.group(2).strip().upper()
+        else:
+            cant = 1
+            nombre = linea.upper()
+        if nombre and cant > 0:
+            items.append({
+                "item_name": nombre,
+                "quantity": cant,
+                "variant_name": ""
+            })
+    return items
+
+def aplicar_corte_hermetico(momento_corte_utc, limpiar_contenido=True):
+    if momento_corte_utc.tzinfo is None:
+        momento_corte_utc = momento_corte_utc.replace(tzinfo=timezone.utc)
+    else:
+        momento_corte_utc = momento_corte_utc.astimezone(timezone.utc)
+
+    if limpiar_contenido:
+        estado_global["respaldo"] = {
+            "completados": estado_global["completados"].copy(),
+            "cantidades_al_completar": estado_global["cantidades_al_completar"].copy(),
+            "productos_manuales_global": {k: v.copy() for k, v in estado_global["productos_manuales_global"].items()},
+            "tickets_manuales": [dict(t) for t in estado_global["tickets_manuales"]],
+            "tickets_fijados": estado_global["tickets_fijados"].copy(),
+            "notas_tablero": estado_global["notas_tablero"].copy(),
+            "colaboradores": estado_global["colaboradores"].copy(),
+            "num_columnas": estado_global["num_columnas"],
+            "dias_entrega_activos": estado_global["dias_entrega_activos"].copy(),
+            "asignaciones_productos": estado_global["asignaciones_productos"].copy(),
+            "urgentes_activos": estado_global["urgentes_activos"].copy(),
+            "tickets_completados_items": estado_global["tickets_completados_items"].copy(),
+            "titulos_personalizados_tickets": estado_global["titulos_personalizados_tickets"].copy(),
+            "notas_personalizadas_tickets": estado_global["notas_personalizadas_tickets"].copy(),
+            "dias_entrega_tickets": estado_global["dias_entrega_tickets"].copy(),
+            "tipos_entrega_tickets": estado_global["tipos_entrega_tickets"].copy(),
+            "hora_corte_utc": estado_global["hora_corte_utc"],
+            "candado_corte_activo": estado_global.get("candado_corte_activo", False),
+            "tiempos_creacion_manual": estado_global["tiempos_creacion_manual"].copy(),
+            "cantidades_previas_productos": estado_global["cantidades_previas_productos"].copy()
+        }
+        estado_global["completados"].clear()
+        estado_global["cantidades_al_completar"].clear()
+        estado_global["productos_manuales_global"].clear()
+        estado_global["tickets_manuales"].clear()
+        estado_global["tickets_fijados"].clear()
+        estado_global["asignaciones_productos"].clear()
+        estado_global["urgentes_activos"].clear()
+        estado_global["tickets_completados_items"].clear()
+        estado_global["titulos_personalizados_tickets"].clear()
+        estado_global["notas_personalizadas_tickets"].clear()
+        estado_global["dias_entrega_tickets"].clear()
+        estado_global["tipos_entrega_tickets"].clear()
+        estado_global["notas_tablero"].clear()
+        estado_global["tiempos_creacion_manual"].clear()
+        estado_global["cantidades_previas_productos"].clear()
+        estado_global["descartar_celebracion"] = False
+        estado_global["descartar_celebracion_tickets"] = False
+
+    estado_global["hora_corte_utc"] = momento_corte_utc
+    estado_global["candado_corte_activo"] = True
+    estado_global["ids_recibos_conocidos"] = set()
+    obtener_recibos_hoy_cached.clear()
+    disparar_sync()
+
+def borrar_todo():
+    momento_corte = datetime.now(timezone.utc)
+    aplicar_corte_hermetico(momento_corte, limpiar_contenido=True)
+    hora_mx_str = momento_corte.astimezone(TZ_MEXICO).strftime("%d/%m %I:%M:%S %p")
+    st.toast(f"Candado sellado: solo pedidos posteriores a {hora_mx_str}")
+
+def restaurar_estado():
+    if estado_global["respaldo"]:
+        estado_global["completados"] = estado_global["respaldo"]["completados"].copy()
+        estado_global["cantidades_al_completar"] = estado_global["respaldo"]["cantidades_al_completar"].copy()
+        estado_global["productos_manuales_global"] = {k: v.copy() for k, v in estado_global["respaldo"]["productos_manuales_global"].items()}
+        estado_global["tickets_manuales"] = [dict(t) for t in estado_global["respaldo"].get("tickets_manuales", [])]
+        estado_global["tickets_fijados"] = estado_global["respaldo"].get("tickets_fijados", set()).copy()
+        estado_global["notas_tablero"] = estado_global["respaldo"]["notas_tablero"].copy()
+        estado_global["colaboradores"] = estado_global["respaldo"]["colaboradores"].copy()
+        estado_global["num_columnas"] = estado_global["respaldo"]["num_columnas"]
+        estado_global["dias_entrega_activos"] = estado_global["respaldo"].get("dias_entrega_activos", ["MIÉRCOLES", "JUEVES", "VIERNES"]).copy()
+        estado_global["asignaciones_productos"] = estado_global["respaldo"]["asignaciones_productos"].copy()
+        estado_global["urgentes_activos"] = estado_global["respaldo"]["urgentes_activos"].copy()
+        estado_global["tickets_completados_items"] = estado_global["respaldo"]["tickets_completados_items"].copy()
+        estado_global["titulos_personalizados_tickets"] = estado_global["respaldo"]["titulos_personalizados_tickets"].copy()
+        estado_global["notas_personalizadas_tickets"] = estado_global["respaldo"].get("notas_personalizadas_tickets", {}).copy()
+        estado_global["dias_entrega_tickets"] = estado_global["respaldo"].get("dias_entrega_tickets", {}).copy()
+        estado_global["tipos_entrega_tickets"] = estado_global["respaldo"].get("tipos_entrega_tickets", {}).copy()
+        estado_global["hora_corte_utc"] = estado_global["respaldo"]["hora_corte_utc"]
+        estado_global["candado_corte_activo"] = estado_global["respaldo"].get("candado_corte_activo", False)
+        estado_global["tiempos_creacion_manual"] = estado_global["respaldo"]["tiempos_creacion_manual"].copy()
+        estado_global["cantidades_previas_productos"] = estado_global["respaldo"]["cantidades_previas_productos"].copy()
+        estado_global["respaldo"] = None
+        estado_global["descartar_celebracion"] = False
+        estado_global["descartar_celebracion_tickets"] = False
+        estado_global["ids_recibos_conocidos"] = None
+        obtener_recibos_hoy_cached.clear()
+        disparar_sync()
+        st.toast("Tablero restaurado correctamente")
+    else:
+        st.toast("Sin respaldo previo disponible")
+
+def alternar_estado(producto, cantidad_actual):
+    if producto in estado_global["completados"]:
+        estado_global["completados"].remove(producto)
+        estado_global["cantidades_al_completar"].pop(producto, None)
+    else:
+        estado_global["completados"].add(producto)
+        estado_global["cantidades_al_completar"][producto] = cantidad_actual
+    estado_global["descartar_celebracion"] = False
+    disparar_sync()
+
+def alternar_fijar_ticket(ticket_id):
+    if ticket_id in estado_global["tickets_fijados"]:
+        estado_global["tickets_fijados"].discard(ticket_id)
+        st.toast("Ticket desfijado")
+    else:
+        estado_global["tickets_fijados"].add(ticket_id)
+        st.toast("Ticket fijado arriba")
+    disparar_sync()
+
+def asignar_colaborador_callback(producto):
+    colab_elegido = st.session_state.get(f"select_asignar_{producto}", "NINGUNO")
+    if colab_elegido and colab_elegido != "NINGUNO":
+        estado_global["asignaciones_productos"][producto] = colab_elegido
+    else:
+        estado_global["asignaciones_productos"].pop(producto, None)
+    disparar_sync()
+
+def asignar_dia_ticket_callback(ticket_id):
+    dia_elegido = st.session_state.get(f"select_dia_ticket_{ticket_id}", "SIN ASIGNAR")
+    if dia_elegido and dia_elegido != "SIN ASIGNAR":
+        estado_global["dias_entrega_tickets"][ticket_id] = dia_elegido
+    else:
+        estado_global["dias_entrega_tickets"].pop(ticket_id, None)
+    disparar_sync()
+
+def asignar_tipo_entrega_callback(ticket_id):
+    tipo_elegido = st.session_state.get(f"select_tipo_entrega_{ticket_id}", "PEDIDO EN RUTA")
+    estado_global["tipos_entrega_tickets"][ticket_id] = tipo_elegido
+    disparar_sync()
+
+def toggle_dia_activo_callback(dia_nombre):
+    marcado = st.session_state.get(f"chk_dia_activo_{dia_nombre}", False)
+    actuales = list(estado_global.get("dias_entrega_activos", ["MIÉRCOLES", "JUEVES", "VIERNES"]))
+    if marcado:
+        if dia_nombre not in actuales:
+            actuales.append(dia_nombre)
+    else:
+        if len(actuales) <= 1 and dia_nombre in actuales:
+            st.session_state[f"chk_dia_activo_{dia_nombre}"] = True
+            st.toast("Debes mantener al menos un día activo")
+            return
+        if dia_nombre in actuales:
+            actuales.remove(dia_nombre)
+    ordenados = [d for d in TODOS_LOS_DIAS_SEMANA if d in actuales]
+    estado_global["dias_entrega_activos"] = ordenados
+    config_guardada["dias_entrega_activos"] = ordenados
+    guardar_configuracion_sistema(config_guardada)
+    disparar_sync(guardar_disco=False)
+
+def toggle_sonido_callback():
+    activo = st.session_state.get("chk_sonido_nuevo_ticket", True)
+    estado_global["sonido_nuevo_ticket"] = bool(activo)
+    config_guardada["sonido_nuevo_ticket"] = bool(activo)
+    guardar_configuracion_sistema(config_guardada)
+    disparar_sync(guardar_disco=False)
+
+def alternar_urgente(producto):
+    if producto in estado_global["urgentes_activos"]:
+        estado_global["urgentes_activos"].remove(producto)
+        st.toast(f"Urgente retirado de {producto}")
+    else:
+        estado_global["urgentes_activos"].add(producto)
+        st.toast(f"¡{producto} marcado como URGENTE!", icon="🔥")
+    disparar_sync()
+
+def normalizar_texto_orden(texto):
+    nfkd_form = unicodedata.normalize('NFKD', texto)
+    return "".join([c for c in nfkd_form if not unicodedata.combining(c)]).upper()
+
+def reproducir_alerta_nuevo_pedido():
+    components.html("""
+        <script>
+        (function() {
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) return;
+                const ctx = new AudioCtx();
+                if (ctx.state === 'suspended') { ctx.resume(); }
+                const now = ctx.currentTime;
+                const notas = [880, 1174.66];
+                notas.forEach((freq, idx) => {
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = 'sine';
+                    osc.frequency.setValueAtTime(freq, now + idx * 0.16);
+                    gain.gain.setValueAtTime(0.001, now + idx * 0.16);
+                    gain.gain.exponentialRampToValueAtTime(0.28, now + idx * 0.16 + 0.03);
+                    gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.16 + 0.28);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start(now + idx * 0.16);
+                    osc.stop(now + idx * 0.16 + 0.3);
+                });
+            } catch (e) {}
+        })();
+        </script>
+    """, height=0, width=0)
+
+# ==========================================
+# 3. ESTILOS CSS
+# ==========================================
 st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@700;800;900&family=JetBrains+Mono:wght@800;900&display=swap');
 
-/* Ocultar barra superior de Streamlit (Share, GitHub, menú, etc.) */
-header[data-testid="stHeader"],
-[data-testid="stToolbar"],
-[data-testid="stDecoration"],
-#MainMenu,
-footer {
-    display: none !important;
-    visibility: hidden !important;
-}
+    .stApp { background-color: #0b0f19 !important; font-family: 'Plus Jakarta Sans', sans-serif !important; color-scheme: dark !important; }
+    
+    #MainMenu, footer, header, 
+    div[data-testid="stToolbar"], 
+    div[data-testid="stDecoration"], 
+    div[data-testid="stStatusWidget"],
+    .stAppDeployButton {
+        visibility: hidden !important;
+        display: none !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+    }
+    
+    .block-container {
+        padding-top: 0.15rem !important; 
+        padding-bottom: 4.5rem !important;
+        padding-left: 0.4rem !important; 
+        padding-right: 0.4rem !important;
+        max-width: 100% !important;
+    }
 
-/* Compactar márgenes para que quepa en una sola pantalla sin scroll */
-.block-container {
-    padding-top: 0.7rem !important;
-    padding-bottom: 0.5rem !important;
-    padding-left: 0.8rem !important;
-    padding-right: 0.8rem !important;
-    max-width: 600px !important;
-}
+    div[data-testid="stHorizontalBlock"] {
+        gap: 0.35rem !important;
+    }
+    div[data-testid="column"] div[data-testid="stHorizontalBlock"] {
+        gap: 0.25rem !important;
+        align-items: center !important;
+    }
 
-html, body, [class*="css"], .stRadio label {
-    font-family: 'Press Start 2P', monospace !important;
-    background-color: #121212;
-    color: #f0f0f0;
-}
+    div[data-testid="stSelectbox"] {
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    div[data-baseweb="select"] > div {
+        background-color: #121827 !important;
+        color: #ffffff !important;
+        border: 1px solid rgba(255, 255, 255, 0.25) !important;
+        border-radius: 7px !important;
+        min-height: 34px !important;
+        height: 34px !important;
+        padding-left: 8px !important;
+        padding-right: 4px !important;
+        box-shadow: 0 2px 4px rgba(0,0,0,0.25) !important;
+        display: flex !important;
+        align-items: center !important;
+    }
+    div[data-baseweb="select"] > div > div:first-child {
+        padding: 0 !important;
+        overflow: hidden !important;
+    }
+    div[data-baseweb="select"] span,
+    div[data-baseweb="select"] div[value] {
+        color: #ffffff !important;
+        font-size: 11.5px !important;
+        font-weight: 800 !important;
+        letter-spacing: 0.2px !important;
+        white-space: nowrap !important;
+        overflow: hidden !important;
+        text-overflow: ellipsis !important;
+    }
+    div[data-baseweb="select"] svg {
+        color: #ffffff !important;
+        fill: #ffffff !important;
+        width: 14px !important;
+        height: 14px !important;
+        margin-left: 2px !important;
+        flex-shrink: 0 !important;
+    }
+    div[data-baseweb="popover"], div[data-baseweb="menu"] {
+        background-color: #121827 !important;
+        color: #ffffff !important;
+    }
+    li[role="option"] {
+        background-color: #121827 !important;
+        color: #ffffff !important;
+        font-size: 12px !important;
+        font-weight: 700 !important;
+    }
+    li[role="option"]:hover {
+        background-color: #1e293b !important;
+        color: #60a5fa !important;
+    }
 
-.stButton>button {
-    font-family: 'Press Start 2P', monospace;
-    background-color: #ff2a6d;
-    color: white;
-    border: 3px solid #ffffff;
-    border-radius: 0px;
-    padding: 10px 14px;
-    width: 100%;
-    font-size: 11px;
-    box-shadow: 4px 4px 0px #05d9e8;
-    cursor: pointer;
-    margin-top: 2px;
-}
-.stButton>button:hover { background-color: #d11a55; color: white; }
+    .banner-notas-container {
+        background: #121827 !important;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 12px;
+        padding: 8px 12px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+        display: flex;
+        align-items: center;
+        width: 100% !important;
+        box-sizing: border-box;
+        gap: 10px;
+        min-height: 40px;
+        margin-bottom: 6px;
+    }
 
-.retro-box {
-    border: 4px solid #05d9e8;
-    background-color: #1e1e2e;
-    padding: 14px;
-    margin-bottom: 12px;
-    box-shadow: 5px 5px 0px #ff2a6d;
-    line-height: 1.5;
-    font-size: 11px;
-}
+    .banner-notas-tag {
+        background: #0077ed !important;
+        color: #ffffff !important;
+        font-weight: 900;
+        font-size: 10px !important;
+        letter-spacing: 1px;
+        padding: 4px 10px;
+        border-radius: 8px;
+        text-transform: uppercase;
+        white-space: nowrap;
+        flex-shrink: 0;
+        border: 1px solid rgba(255, 255, 255, 0.25);
+    }
 
-.hud-bar {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    background-color: #0b0b14;
-    border: 3px solid #333;
-    padding: 8px 10px;
-    margin-bottom: 8px;
-    font-size: 9px;
-    color: #ffd700;
-}
+    .banner-nota-texto {
+        color: #ffffff;
+        font-size: 15px !important;
+        font-weight: 900 !important;
+        line-height: 1.2;
+        letter-spacing: 0.5px;
+        text-transform: uppercase !important;
+        flex: 1 !important;
+        word-break: break-word;
+    }
 
-h1, h2, h3 {
-    color: #05d9e8;
-    text-align: center;
-    font-size: 15px !important;
-    line-height: 1.4;
-    margin-top: 0px !important;
-    margin-bottom: 10px !important;
-    padding-top: 0px !important;
-}
-</style>
+    .full-screen-celebracion {
+        background: linear-gradient(180deg, #1e1b18 0%, #0b0f19 100%);
+        border: 1px solid rgba(255, 149, 0, 0.3);
+        border-radius: 16px;
+        box-shadow: 0 0 25px rgba(255, 149, 0, 0.25);
+        padding: 20px 14px 14px 14px;
+        text-align: center;
+        margin: 6px 0 10px 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .celebracion-tickets-melissa {
+        background: linear-gradient(160deg, #0f2922 0%, #111827 55%, #0b0f19 100%);
+        border: 1.5px solid rgba(52, 211, 153, 0.45);
+        border-radius: 18px;
+        box-shadow: 0 0 30px rgba(16, 185, 129, 0.22);
+        padding: 26px 18px 22px 18px;
+        text-align: center;
+        margin: 8px 0 14px 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .header-logo-container {
+        display: flex; justify-content: space-between; align-items: center;
+        margin-bottom: 4px; width: 100%; padding: 0 2px; flex-wrap: nowrap; gap: 6px;
+    }
+    
+    .header-left-group { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+    .header-logo-img { height: 34px !important; width: auto; object-fit: contain; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.4)); display: block !important; }
+
+    .header-title {
+        color: #ffffff !important; 
+        font-weight: 900 !important; 
+        font-size: 17px !important;
+        line-height: 1.1; 
+        letter-spacing: 0.6px; 
+        margin: 0; 
+        padding: 0; 
+        white-space: nowrap;
+        text-transform: uppercase;
+        text-shadow: 0 2px 8px rgba(255, 255, 255, 0.2);
+    }
+
+    .sub-brand-line { display: flex; align-items: center; gap: 6px; font-size: 8.5px; color: #9ca3af; font-weight: 700; letter-spacing: 0.6px; flex-wrap: wrap; }
+    .sync-text-inline { color: #38bdf8; font-weight: 700; }
+    .candado-badge-inline {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        background: rgba(245, 158, 11, 0.16);
+        border: 1px solid rgba(251, 191, 36, 0.45);
+        color: #fbbf24;
+        padding: 1px 5px;
+        border-radius: 5px;
+        font-size: 8px;
+        font-weight: 800;
+    }
+
+    .header-clock-large {
+        background: #121827; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 6px 12px;
+        color: #ffffff !important; font-size: 13px !important; font-weight: 900 !important;
+        letter-spacing: 0.8px; display: flex; align-items: center; gap: 6px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.3); white-space: nowrap;
+    }
+
+    @keyframes pulseBlueSolid {
+        0% { box-shadow: 0 0 4px rgba(0, 119, 237, 0.5); border-color: #0077ed; }
+        50% { box-shadow: 0 0 16px rgba(0, 119, 237, 0.9); border-color: #60a5fa; }
+        100% { box-shadow: 0 0 4px rgba(0, 119, 237, 0.5); border-color: #0077ed; }
+    }
+
+    .anim-azul-nuevo { animation: pulseBlueSolid 1.2s infinite ease-in-out !important; }
+
+    .metrics-row {
+        display: flex; justify-content: space-around; align-items: center;
+        background: #121827; border-radius: 12px; padding: 6px 10px 8px 10px;
+        margin-bottom: 6px; border: 1px solid rgba(255,255,255,0.06); position: relative; overflow: hidden;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.25);
+    }
+
+    .progress-bar-bg { position: absolute; bottom: 0; left: 0; right: 0; height: 2.5px; background: #1f2937; }
+    .progress-bar-fill {
+        height: 100%; background: linear-gradient(90deg, #ff9500 0%, #ffcc00 100%);
+        box-shadow: 0 0 5px rgba(255, 149, 0, 0.5); transition: width 0.5s ease-in-out;
+        border-radius: 0 2px 2px 0;
+    }
+
+    .metric-inline {
+        display: flex; align-items: center; gap: 5px; font-size: 10px !important;
+        font-weight: 700 !important; color: #9ca3af; letter-spacing: 0.3px; text-transform: uppercase;
+    }
+
+    .metric-inline .val { font-size: 13px !important; font-weight: 800 !important; color: #f87171; }
+    .pct-avance { font-size: 9.5px !important; font-weight: 800 !important; color: #9ca3af !important; letter-spacing: 0.5px; text-transform: uppercase; }
+
+    .footer-sutil {
+        position: fixed; bottom: 0; left: 0; right: 0; background: #070a10; border-top: 1px solid rgba(255,255,255,0.06); padding: 2px 8px; text-align: center; font-size: 8.5px !important; font-weight: 800 !important; color: #6b7280 !important; z-index: 999;
+    }
+
+    .footer-sutil span { color: #34c759 !important; font-weight: 900 !important; }
+
+    .card-master-container {
+        border-radius: 10px;
+        padding: 8px 10px;
+        margin-bottom: 4px;
+        box-shadow: 0 3px 12px rgba(0,0,0,0.35);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        min-height: 58px;
+        backdrop-filter: blur(10px);
+    }
+
+    .card-content-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        gap: 6px;
+    }
+
+    .card-master-pendiente { background: #dc2626 !important; border: 1px solid rgba(239, 68, 68, 0.4) !important; color: #ffffff !important; }
+    .card-master-asignado { background: #ea580c !important; border: 1px solid rgba(251, 146, 60, 0.8) !important; color: #ffffff !important; box-shadow: 0 0 14px rgba(234, 88, 12, 0.45) !important; }
+    .card-master-urgente { background: #b91c1c !important; border: 2px solid #fbbf24 !important; color: #ffffff !important; box-shadow: 0 0 14px rgba(251, 191, 36, 0.4) !important; }
+    
+    .card-master-nuevo-azul { background: #0077ed !important; border: 2px solid #ffffff !important; color: #ffffff !important; box-shadow: 0 0 14px rgba(0, 119, 237, 0.7) !important; }
+    
+    .card-master-completado { background: #047857 !important; border: 1px solid rgba(16, 185, 129, 0.4) !important; color: #ffffff !important; opacity: 0.75; }
+    .card-master-completado .card-master-title,
+    .card-master-completado .card-master-num {
+        text-decoration: line-through !important;
+        text-decoration-thickness: 2px !important;
+        text-decoration-color: rgba(255, 255, 255, 0.8) !important;
+    }
+
+    .card-master-title {
+        font-size: 12px !important;
+        font-weight: 800 !important;
+        text-transform: uppercase !important;
+        line-height: 1.15 !important;
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+    }
+
+    .card-master-num {
+        font-family: 'JetBrains Mono', monospace !important;
+        font-size: 28px !important;
+        font-weight: 900 !important;
+        line-height: 1 !important;
+        text-align: right;
+        min-width: 40px;
+    }
+
+    .colab-asignado-txt {
+        font-size: 9.5px !important;
+        font-weight: 900 !important;
+        color: #ffffff !important;
+        margin-top: 2px;
+        letter-spacing: 0.5px;
+        text-transform: uppercase;
+        border-top: 1px solid rgba(255, 255, 255, 0.25);
+        padding-top: 2px;
+    }
+
+    div.stFormSubmitButton > button {
+        background-color: #0077ed !important;
+        background: #0077ed !important;
+        color: #ffffff !important;
+        font-weight: 900 !important;
+        border: 1px solid #60a5fa !important;
+    }
+    div.stFormSubmitButton > button p {
+        color: #ffffff !important;
+        font-weight: 900 !important;
+    }
+    div.stFormSubmitButton > button:hover {
+        background-color: #1d4ed8 !important;
+        background: #1d4ed8 !important;
+        border-color: #93c5fd !important;
+    }
+
+    button:focus, button:active, button:focus-visible {
+        outline: none !important;
+        box-shadow: none !important;
+    }
+
+    div[data-testid="stButton"] {
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    div[data-testid="stButton"] button {
+        background-color: #121827 !important;
+        background: #121827 !important;
+        color: #ffffff !important;
+        border: 1px solid rgba(255, 255, 255, 0.25) !important;
+        border-radius: 7px !important;
+        font-weight: 900 !important;
+        font-size: 12.5px !important;
+        letter-spacing: 0.4px !important;
+        text-transform: uppercase !important;
+        box-shadow: 0 2px 4px rgba(0,0,0,0.25) !important;
+        height: 30px !important;
+        min-height: 30px !important;
+        padding: 0px 4px !important;
+        width: 100% !important;
+        white-space: nowrap !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+    }
+    div[data-testid="stButton"] button p {
+        font-size: 12.5px !important;
+        font-weight: 900 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        line-height: 1 !important;
+        white-space: nowrap !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+    }
+
+    div[data-testid="stButton"] button:hover {
+        background-color: #1e293b !important;
+        background: #1e293b !important;
+        color: #ffffff !important;
+        border-color: #60a5fa !important;
+    }
+
+    /* ==========================================
+       PROTOTIPO UI TARJETA TICKET (CABECERA AZUL + CÁPSULA FLOTANTE DE ETIQUETAS)
+       ========================================== */
+    .ticket-proto-wrapper {
+        margin-bottom: 10px;
+    }
+    .ticket-proto-header-blue {
+        background: linear-gradient(145deg, #0077ed 0%, #0284c7 100%);
+        border-radius: 22px 22px 14px 14px;
+        padding: 16px 18px 26px 18px;
+        color: #ffffff;
+        box-shadow: 0 10px 24px rgba(2, 132, 199, 0.35);
+        position: relative;
+        border: 1px solid rgba(255, 255, 255, 0.25);
+    }
+    .ticket-proto-header-completed {
+        background: linear-gradient(145deg, #059669 0%, #047857 100%);
+        border-radius: 22px 22px 14px 14px;
+        padding: 16px 18px 26px 18px;
+        color: #ffffff;
+        box-shadow: 0 10px 24px rgba(5, 150, 105, 0.3);
+        position: relative;
+        border: 1px solid rgba(255, 255, 255, 0.25);
+    }
+    .ticket-proto-header-pinned {
+        border: 2px solid #fbbf24 !important;
+        box-shadow: 0 10px 26px rgba(251, 191, 36, 0.28) !important;
+    }
+    .ticket-capsula-dias-pill {
+        background: #ffffff;
+        border-radius: 16px;
+        padding: 6px 10px;
+        margin: -18px 12px 0 12px;
+        box-shadow: 0 8px 20px rgba(15, 23, 42, 0.35);
+        border: 1px solid #e2e8f0;
+        position: relative;
+        z-index: 10;
+        display: flex;
+        align-items: center;
+        justify-content: space-around;
+        gap: 6px;
+        flex-wrap: nowrap;
+    }
+    .dia-chip-base {
+        flex: 1;
+        text-align: center;
+        padding: 5px 6px;
+        border-radius: 10px;
+        font-size: 11px;
+        font-weight: 900;
+        letter-spacing: 0.4px;
+        background: #f1f5f9;
+        color: #64748b;
+        border: 1px solid #e2e8f0;
+        white-space: nowrap;
+    }
+    .dia-chip-activo {
+        flex: 1;
+        text-align: center;
+        padding: 5px 6px;
+        border-radius: 10px;
+        font-size: 11px;
+        font-weight: 900;
+        letter-spacing: 0.4px;
+        color: #ffffff;
+        box-shadow: 0 3px 10px rgba(0, 119, 237, 0.4);
+        white-space: nowrap;
+    }
+
+    /* Botón de Popover unificado por ticket */
+    div[data-testid="stPopover"] {
+        margin-bottom: 8px !important;
+    }
+    div[data-testid="stPopover"] > button {
+        background: #f1f5f9 !important;
+        color: #0f172a !important;
+        border: 1.5px solid #cbd5e1 !important;
+        border-radius: 12px !important;
+        min-height: 38px !important;
+        height: 38px !important;
+        font-weight: 900 !important;
+        font-size: 11.5px !important;
+        letter-spacing: 0.4px !important;
+        width: 100% !important;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08) !important;
+    }
+    div[data-testid="stPopover"] > button:hover {
+        background: #e2e8f0 !important;
+        border-color: #0077ed !important;
+        color: #0077ed !important;
+    }
+
+    /* Botón Fijar Ticket */
+    div.element-container:has(.pin-btn-anchor) {
+        display: none !important;
+        height: 0 !important;
+    }
+    div.element-container:has(.pin-btn-anchor) + div.element-container button {
+        border-radius: 11px !important;
+        height: 38px !important;
+        min-height: 38px !important;
+        font-size: 11px !important;
+        font-weight: 900 !important;
+    }
+
+    /* Transición suave estilo carrusel en lista de ítems de tickets */
+    @keyframes slideItemCarrusel {
+        from { opacity: 0.35; transform: translateY(-6px); }
+        to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Tarjetas de artículos y botones URGENTE/NORMAL grandes y simétricos en Gestión de Tickets */
+    div.element-container:has(.espejo-anchor-hidden) {
+        display: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        height: 0 !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        align-items: stretch !important;
+        margin-bottom: 8px !important;
+        gap: 0.45rem !important;
+        animation: slideItemCarrusel 0.28s ease-out;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:first-child {
+        width: 73% !important;
+        flex: 1 1 73% !important;
+        margin-bottom: 0 !important;
+        display: flex !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:last-child {
+        width: 27% !important;
+        flex: 0 0 27% !important;
+        margin-bottom: 0 !important;
+        display: flex !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"] > div[data-testid="stVerticalBlock"],
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) div.element-container,
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) div[data-testid="stButton"] {
+        width: 100% !important;
+        height: 100% !important;
+        display: flex !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:first-child button {
+        height: 100% !important;
+        min-height: 66px !important;
+        padding: 14px 16px !important;
+        border-radius: 14px !important;
+        justify-content: flex-start !important;
+        text-align: left !important;
+        white-space: normal !important;
+        box-shadow: 0 4px 10px rgba(0, 0, 0, 0.22) !important;
+        transition: all 0.25s ease !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:first-child button p {
+        font-size: 17px !important;
+        font-weight: 900 !important;
+        line-height: 1.28 !important;
+        letter-spacing: 0.3px !important;
+        white-space: normal !important;
+        justify-content: flex-start !important;
+        text-align: left !important;
+        width: 100% !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:last-child button {
+        height: 100% !important;
+        min-height: 66px !important;
+        padding: 14px 8px !important;
+        border-radius: 14px !important;
+        box-shadow: 0 4px 10px rgba(0, 0, 0, 0.22) !important;
+        transition: all 0.25s ease !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:last-child button p {
+        font-size: 13px !important;
+        font-weight: 900 !important;
+        letter-spacing: 0.4px !important;
+    }
+
+    /* Botón FAB flotante con tickets pendientes */
+    .fab-pendientes-floating {
+        position: fixed;
+        bottom: 28px;
+        right: 16px;
+        z-index: 1000;
+        background: linear-gradient(135deg, #0077ed 0%, #2563eb 100%);
+        color: #ffffff !important;
+        text-decoration: none !important;
+        padding: 11px 16px;
+        border-radius: 999px;
+        font-weight: 900;
+        font-size: 12px;
+        letter-spacing: 0.5px;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        box-shadow: 0 8px 22px rgba(0, 119, 237, 0.55);
+        border: 1.5px solid rgba(255, 255, 255, 0.4);
+        transition: transform 0.2s ease, box-shadow 0.2s ease;
+    }
+    .fab-pendientes-floating:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 12px 26px rgba(0, 119, 237, 0.75);
+    }
+    .fab-badge-count {
+        background: #ffffff;
+        color: #0077ed;
+        font-family: 'JetBrains Mono', monospace;
+        font-weight: 900;
+        font-size: 13px;
+        padding: 1px 8px;
+        border-radius: 999px;
+    }
+
+    @media (max-width: 768px) {
+        .ocultar-en-movil { display: none !important; }
+        .block-container { padding-left: 2px !important; padding-right: 2px !important; }
+        div[data-testid="column"] { width: 100% !important; flex: 1 1 100% !important; margin-bottom: 2px !important; }
+        .header-logo-container { flex-direction: row !important; justify-content: space-between !important; align-items: center !important; padding: 0 2px !important; }
+        .header-logo-img { height: 30px !important; display: block !important; }
+        .header-title { font-size: 13px !important; }
+        
+        .card-master-title { font-size: 14px !important; }
+        .card-master-num { font-size: 32px !important; }
+        .card-master-container { min-height: 60px !important; padding: 8px 10px !important; border-radius: 10px !important; }
+
+        div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:first-child button {
+            min-height: 70px !important;
+            padding: 15px 14px !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:first-child button p {
+            font-size: 17.5px !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:last-child button {
+            min-height: 70px !important;
+            padding: 15px 8px !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.espejo-anchor-hidden) > div[data-testid="column"]:last-child button p {
+            font-size: 12.5px !important;
+        }
+    }
+    </style>
 """, unsafe_allow_html=True)
 
-# Control de estados
-if "nivel" not in st.session_state:
-    st.session_state.nivel = 0
-if "musica" not in st.session_state:
-    st.session_state.musica = False
-
-# --- BARRA SUPERIOR (HUD + BOTÓN DE MÚSICA COMPACTO) ---
-col_hud, col_m2 = st.columns([3.2, 1])
-with col_hud:
-    mundo_str = f"1-{st.session_state.nivel}" if st.session_state.nivel > 0 else "START"
-    st.markdown(
-        f"<div class='hud-bar'>"
-        f"<span>1UP:{NOMBRE_JUGADOR_2.upper()}</span>"
-        f"<span>MUNDO:{mundo_str}</span>"
-        f"<span>❤️❤️❤️</span>"
-        f"</div>",
-        unsafe_allow_html=True
-    )
-with col_m2:
-    label_musica = "🔊 ON" if st.session_state.musica else "🔇 OFF"
-    if st.button(label_musica, key="btn_musica"):
-        st.session_state.musica = not st.session_state.musica
-        st.rerun()
-
-if st.session_state.musica:
-    components.html("""
-    <script>
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const ctx = new AudioCtx();
-    const melodia = [
-        [659.25, 0.15], [659.25, 0.15], [0, 0.15], [659.25, 0.15],
-        [0, 0.15], [523.25, 0.15], [659.25, 0.3], [783.99, 0.3],
-        [0, 0.3], [392.00, 0.3], [0, 0.3],
-        [523.25, 0.25], [0, 0.1], [392.00, 0.25], [0, 0.1], [329.63, 0.25],
-        [0, 0.1], [440.00, 0.2], [493.88, 0.2], [466.16, 0.15], [440.00, 0.25],
-        [392.00, 0.2], [659.25, 0.2], [783.99, 0.2], [880.00, 0.25],
-        [698.46, 0.15], [783.99, 0.2], [0, 0.1], [659.25, 0.2],
-        [523.25, 0.15], [587.33, 0.15], [493.88, 0.3], [0, 0.4]
-    ];
-    let idx = 0;
-    function tocarNota() {
-        if (ctx.state === 'suspended') ctx.resume();
-        const [freq, dur] = melodia[idx];
-        if (freq > 0) {
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            osc.type = 'square';
-            osc.frequency.value = freq;
-            gain.gain.setValueAtTime(0.04, ctx.currentTime);
-            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
-            osc.connect(gain);
-            gain.connect(ctx.destination);
-            osc.start();
-            osc.stop(ctx.currentTime + dur);
-        }
-        idx = (idx + 1) % melodia.length;
-        setTimeout(tocarNota, dur * 1000);
-    }
-    tocarNota();
-    </script>
-    """, height=0)
-
 # ==========================================
-# PANTALLA 0: INICIO
+# 4. CONSULTA A LA API DE LOYVERSE
 # ==========================================
-if st.session_state.nivel == 0:
-    st.markdown("<h1>👾 NUESTRA HISTORIA 👾</h1>", unsafe_allow_html=True)
-    st.markdown(f"""
-    <div class='retro-box' style='text-align:center; padding: 24px 16px;'>
-        <p style='font-size:11px;'>AVENTURA DE:</p>
-        <p style='color:#ff2a6d; font-size:15px; margin: 14px 0;'>{NOMBRE_JUGADOR_1} ❤️ {NOMBRE_JUGADOR_2}</p>
-        <p style='font-size:9px; color:#05d9e8;'>TIP: ACTIVA EL SONIDO ARRIBA 🔊</p>
-        <p style='font-size:9px; color:#aaa; margin-top:14px; margin-bottom:0;'>INSERT COIN TO START</p>
-    </div>
-    """, unsafe_allow_html=True)
-    if st.button("▶ PRESIONA START"):
-        st.session_state.nivel = 1
-        st.rerun()
+@st.cache_data(ttl=5, show_spinner=False)
+def obtener_recibos_hoy_cached(created_at_min_str):
+    url = "https://api.loyverse.com/v1.0/receipts"
+    params = {"created_at_min": created_at_min_str, "limit": 250}
+    todos_los_recibos = []
 
-# ==========================================
-# NIVEL 1: QUIZ DE PAREJA
-# ==========================================
-elif st.session_state.nivel == 1:
-    st.markdown("<h2>NIVEL 1: ¿CUÁNTO ME CONOCES?</h2>", unsafe_allow_html=True)
-    st.markdown(f"<div class='retro-box'>{PREGUNTA_QUIZ}</div>", unsafe_allow_html=True)
-    eleccion = st.radio("Elige tu respuesta:", OPCIONES_QUIZ)
-    
-    if st.button("CONFIRMAR RESPUESTA"):
-        if eleccion == RESPUESTA_CORRECTA:
-            st.success("¡CORRECTO! +1000 PTS")
-            st.session_state.nivel = 2
-            st.rerun()
+    try:
+        while True:
+            response = requests.get(url, headers=HEADERS_LOYVERSE, params=params, timeout=4)
+            if response.status_code != 200:
+                break
+
+            data = response.json()
+            recibos = data.get("receipts", [])
+            todos_los_recibos.extend(recibos)
+
+            cursor = data.get("cursor")
+            if not cursor:
+                break
+            params["cursor"] = cursor
+    except Exception:
+        pass
+
+    return todos_los_recibos
+
+def obtener_recibos_hoy():
+    corte_utc = estado_global["hora_corte_utc"]
+    if corte_utc.tzinfo is None:
+        corte_utc = corte_utc.replace(tzinfo=timezone.utc)
+    else:
+        corte_utc = corte_utc.astimezone(timezone.utc)
+
+    candado_activo = estado_global.get("candado_corte_activo", False)
+    created_at_min = corte_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    recibos_crudos = obtener_recibos_hoy_cached(created_at_min)
+
+    recibos_filtrados = []
+    for recibo in recibos_crudos:
+        if recibo.get("cancelled_at"):
+            continue
+        dt_recibo = parsear_fecha_recibo_utc(recibo)
+        if candado_activo:
+            if dt_recibo is not None and dt_recibo > corte_utc:
+                recibos_filtrados.append(recibo)
         else:
-            st.error("¡ERROR! Castigo: Me debes unos tacos. Intenta de nuevo.")
+            if dt_recibo is not None:
+                if dt_recibo >= corte_utc:
+                    recibos_filtrados.append(recibo)
+            else:
+                recibos_filtrados.append(recibo)
+
+    tickets_manuales_filtrados = []
+    for t_man in estado_global.get("tickets_manuales", []):
+        dt_man = parsear_fecha_recibo_utc(t_man)
+        if candado_activo and dt_man is not None and dt_man <= corte_utc:
+            continue
+        tickets_manuales_filtrados.append(t_man)
+
+    return recibos_filtrados + tickets_manuales_filtrados
 
 # ==========================================
-# NIVEL 2: RECUERDO DESBLOQUEADO
+# 5. RENDERIZADO PRINCIPAL CON FRAGMENTO Y VERSION_SYNC
 # ==========================================
-elif st.session_state.nivel == 2:
-    st.markdown("<h2>NIVEL 2: RECUERDO DESBLOQUEADO</h2>", unsafe_allow_html=True)
-    # Imagen con altura controlada para evitar scroll
-    st.markdown(
-        f"<div style='text-align:center; margin-bottom:10px;'>"
-        f"<img src='{URL_FOTO}' style='max-height:240px; width:auto; max-width:100%; border:4px solid #fff; box-shadow: 4px 4px 0px #05d9e8;'>"
-        f"</div>",
-        unsafe_allow_html=True
-    )
-    st.markdown(f"<div class='retro-box'>{RECUERDO_TEXTO}</div>", unsafe_allow_html=True)
-    if st.button("IR AL MUNDO ARCADE 🧡 ▶"):
-        st.session_state.nivel = 3
-        st.rerun()
+@st.fragment(run_every=3)
+def renderizar_aplicacion():
+    _ = estado_global["version_sync"]
 
-# ==========================================
-# NIVEL 3: MUNDO ARCADE CON GORRITO NARANJA, TORSO BLANCO, PANTALÓN AZUL Y TIROLESA
-# ==========================================
-elif st.session_state.nivel == 3:
-    st.markdown("<h2>🧡 MUNDO 1-1: LA TIROLESA DEL AMOR 🧡</h2>", unsafe_allow_html=True)
-    st.markdown(
-        "<p style='text-align:center; font-size:9px; color:#aaa; line-height:1.4; margin-bottom:6px;'>"
-        "1. Junta los 3 corazones y golpea el bloque [?]<br>"
-        "2. Sube a la plataforma alta y salta a la TIROLESA"
-        "</p>",
-        unsafe_allow_html=True
-    )
+    recibos = obtener_recibos_hoy()
+    conteo_productos = {}
+    infinitos_activos = set()
+    urgentes_activos = estado_global["urgentes_activos"]
+    ultima_hora_loyverse_utc = None
 
-    arcade_html = """
-    <div style="text-align:center; font-family:'Press Start 2P', monospace; user-select:none;">
-        <canvas id="gameCanvas" width="540" height="235" style="border:4px solid #05d9e8; background:#5c94fc; max-width:100%; box-shadow: 5px 5px 0px #ff2a6d;"></canvas>
-        
-        <div style="margin-top:8px; display:flex; justify-content:space-between; max-width:540px; margin-left:auto; margin-right:auto;">
-            <div>
-                <button ontouchstart="keys.left=true" ontouchend="keys.left=false" onmousedown="keys.left=true" onmouseup="keys.left=false"
-                    style="font-family:'Press Start 2P'; background:#1e1e2e; color:#fff; border:3px solid #fff; padding:11px 16px; font-size:13px; cursor:pointer;">◀</button>
-                <button ontouchstart="keys.right=true" ontouchend="keys.right=false" onmousedown="keys.right=true" onmouseup="keys.right=false"
-                    style="font-family:'Press Start 2P'; background:#1e1e2e; color:#fff; border:3px solid #fff; padding:11px 16px; font-size:13px; margin-left:6px; cursor:pointer;">▶</button>
+    ids_actuales = {obtener_clave_unica_ticket(r, i) for i, r in enumerate(recibos)}
+    if estado_global["ids_recibos_conocidos"] is None:
+        estado_global["ids_recibos_conocidos"] = ids_actuales
+    else:
+        nuevos_ids = ids_actuales - estado_global["ids_recibos_conocidos"]
+        if nuevos_ids:
+            estado_global["ids_recibos_conocidos"].update(nuevos_ids)
+            estado_global["ultimo_ping_sonido_id"] += 1
+            estado_global["descartar_celebracion_tickets"] = False
+        else:
+            estado_global["ids_recibos_conocidos"] = ids_actuales
+
+    if estado_global.get("sonido_nuevo_ticket", True):
+        ping_actual = estado_global.get("ultimo_ping_sonido_id", 0)
+        if ping_actual > st.session_state.get("ultimo_sonido_reproducido_local", 0):
+            st.session_state.ultimo_sonido_reproducido_local = ping_actual
+            reproducir_alerta_nuevo_pedido()
+            st.toast("Nuevo pedido recibido")
+
+    if recibos:
+        for recibo in recibos:
+            if not recibo.get("es_manual"):
+                dt_recibo = parsear_fecha_recibo_utc(recibo)
+                if dt_recibo and (ultima_hora_loyverse_utc is None or dt_recibo > ultima_hora_loyverse_utc):
+                    ultima_hora_loyverse_utc = dt_recibo
+
+            for item in recibo.get("line_items", []):
+                nombre = item.get("item_name", "Producto")
+                cantidad = item.get("quantity", 0)
+                
+                variante = item.get("variant_name")
+                if not variante or variante == "Default":
+                    variante = item.get("option_values") or item.get("variant") or item.get("options") or ""
+                
+                if isinstance(variante, list):
+                    variante = " / ".join([str(v.get("name") or v) for v in variante if v])
+                elif isinstance(variante, dict):
+                    variante = str(variante.get("name", ""))
+
+                if variante and variante != "Default" and str(variante).strip():
+                    nombre_completo = f"{nombre} ({variante})"
+                else:
+                    nombre_completo = nombre
+
+                cant_num = int(cantidad) if float(cantidad).is_integer() else cantidad
+                conteo_productos[nombre_completo] = conteo_productos.get(nombre_completo, 0) + cant_num
+
+    ahora_epoch = time.time()
+    for prod_manual, datos in estado_global["productos_manuales_global"].items():
+        if isinstance(datos, dict):
+            cant_manual = datos.get("cantidad", 1)
+            es_infinito = datos.get("infinito", False)
+            es_urgente = datos.get("urgente", False)
+        else:
+            cant_manual = datos
+            es_infinito = False
+            es_urgente = False
+
+        if prod_manual not in estado_global["tiempos_creacion_manual"]:
+            estado_global["tiempos_creacion_manual"][prod_manual] = ahora_epoch
+
+        if es_infinito:
+            conteo_productos[prod_manual] = 1  
+            infinitos_activos.add(prod_manual)
+        else:
+            conteo_productos[prod_manual] = conteo_productos.get(prod_manual, 0) + cant_manual
+
+        if es_urgente:
+            urgentes_activos.add(prod_manual)
+
+    for prod, cant_actual in conteo_productos.items():
+        cantidad_anterior = estado_global["cantidades_previas_productos"].get(prod, None)
+        if cantidad_anterior is None:
+            if prod not in estado_global["tiempos_creacion_manual"]:
+                estado_global["tiempos_creacion_manual"][prod] = ahora_epoch
+            estado_global["cantidades_previas_productos"][prod] = cant_actual
+        elif cant_actual > cantidad_anterior:
+            estado_global["tiempos_creacion_manual"][prod] = ahora_epoch
+            estado_global["cantidades_previas_productos"][prod] = cant_actual
+        elif cant_actual < cantidad_anterior:
+            estado_global["cantidades_previas_productos"][prod] = cant_actual
+
+    if ultima_hora_loyverse_utc:
+        hora_sync_loyverse = ultima_hora_loyverse_utc.astimezone(TZ_MEXICO).strftime("%H:%M:%S")
+    else:
+        hora_sync_loyverse = "SIN RECIBOS"
+
+    candado_html = ""
+    if estado_global.get("candado_corte_activo"):
+        hora_corte_mx = estado_global["hora_corte_utc"].astimezone(TZ_MEXICO).strftime("%d/%m %I:%M %p")
+        candado_html = f'<span class="candado-badge-inline" title="Candado sellado: solo recibe pedidos posteriores a esta fecha y hora"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg> DESDE {hora_corte_mx}</span>'
+
+    for prod, cant_total in conteo_productos.items():
+        if prod in estado_global["completados"] and prod not in infinitos_activos:
+            cant_marcada = estado_global["cantidades_al_completar"].get(prod, cant_total)
+            if cant_total > cant_marcada:
+                estado_global["completados"].remove(prod)
+                estado_global["cantidades_al_completar"].pop(prod, None)
+
+    if "num_campos_colab" not in st.session_state:
+        st.session_state.num_campos_colab = max(6, len(estado_global["colaboradores"]))
+
+    ahora_mexico = datetime.now(TZ_MEXICO)
+    hora_mexico_12h = ahora_mexico.strftime("%I:%M:%S %p")
+
+    piezas_totales = sum([1 if p in infinitos_activos else c for p, c in conteo_productos.items()])
+    piezas_pendientes = 0
+    
+    for prod, cant_total in conteo_productos.items():
+        if prod in infinitos_activos:
+            if prod not in estado_global["completados"]:
+                piezas_pendientes += 1
+        else:
+            if prod in estado_global["completados"]:
+                cant_marcada = estado_global["cantidades_al_completar"].get(prod, cant_total)
+                piezas_pendientes += max(0, cant_total - cant_marcada)
+            else:
+                cant_marcada = estado_global["cantidades_al_completar"].get(prod, 0)
+                piezas_pendientes += (cant_total - cant_marcada)
+
+    # ==========================================
+    # ENCABEZADO PRINCIPAL
+    # ==========================================
+    col_hdr_left, col_hdr_mid, col_hdr_right = st.columns([0.45, 0.20, 0.35])
+    
+    with col_hdr_left:
+        st.markdown(f'<div class="header-logo-container"><div class="header-left-group"><img src="{LOGO_URL}" class="header-logo-img" alt="Logo Mostacho"><div><h1 class="header-title">Tablero de Producción</h1><div class="sub-brand-line"><span>MOSTACHO BOTANAS</span><span class="sync-text-inline">| SYNC: {hora_sync_loyverse}</span>{candado_html}</div></div></div></div>', unsafe_allow_html=True)
+
+    with col_hdr_mid:
+        st.markdown(f'<div class="ocultar-en-movil" style="display: flex; align-items: center; justify-content: center; height: 100%;"><div class="header-clock-large" title="Hora local de México"><span>{hora_mexico_12h}</span></div></div>', unsafe_allow_html=True)
+
+    with col_hdr_right:
+        c_nav1, c_nav2, c_nav3 = st.columns(3)
+        with c_nav1:
+            if st.button("TABLERO", use_container_width=True, type="primary" if st.session_state.vista_local == "TABLERO" else "secondary"):
+                st.session_state.vista_local = "TABLERO"
+                st.rerun()
+        with c_nav2:
+            if st.button("TICKETS", use_container_width=True, type="primary" if st.session_state.vista_local == "TICKETS" else "secondary"):
+                st.session_state.vista_local = "TICKETS"
+                st.rerun()
+        with c_nav3:
+            if st.button("AJUSTES", use_container_width=True, type="primary" if st.session_state.vista_local == "AJUSTES" else "secondary"):
+                st.session_state.vista_local = "AJUSTES"
+                st.rerun()
+
+    # BANNER DE NOTAS
+    notas_filtradas = [txt for txt in estado_global["notas_tablero"] if txt.strip()]
+    if notas_filtradas:
+        total_notas = len(notas_filtradas)
+        indice_nota_actual = int(time.time() // 10) % total_notas
+        texto_nota_actual = notas_filtradas[indice_nota_actual].upper()
+        etiqueta_azul = f"NOTA {indice_nota_actual + 1} DE {total_notas}"
+
+        st.markdown(f"""
+            <div class="banner-notas-container">
+                <div class="banner-notas-tag">{etiqueta_azul}</div>
+                <div class="banner-nota-texto">{texto_nota_actual}</div>
             </div>
-            <button ontouchstart="saltar()" onmousedown="saltar()"
-                style="font-family:'Press Start 2P'; background:#ff7700; color:#fff; border:3px solid #fff; padding:11px 16px; font-size:11px; cursor:pointer;">SALTAR ⬆</button>
+        """, unsafe_allow_html=True)
+
+    piezas_completadas = max(0, piezas_totales - piezas_pendientes)
+    pct_progreso = int((piezas_completadas / piezas_totales * 100)) if piezas_totales > 0 else 100
+
+    # MÉTRICAS
+    st.markdown(f"""
+        <div class="metrics-row">
+            <div class="metric-inline">
+                <span>Tickets:</span>
+                <span class="val" style="color: #38bdf8;">{len(recibos)}</span>
+            </div>
+            <div class="metric-inline">
+                <span>Pendientes:</span>
+                <span class="val" style="color: {'#34c759' if piezas_pendientes == 0 else '#f87171'};">{piezas_pendientes}</span>
+            </div>
+            <div class="pct-avance">{pct_progreso}% COMPLETADO</div>
+            <div class="progress-bar-bg">
+                <div class="progress-bar-fill" style="width: {pct_progreso}%;"></div>
+            </div>
         </div>
-        <p id="statusText" style="color:#ffd700; font-size:9px; margin-top:8px; margin-bottom:0; line-height:1.4;">CORAZONES: 0/3 | BLOQUE [?]: PENDIENTE</p>
-    </div>
+    """, unsafe_allow_html=True)
 
-    <script>
-    const canvas = document.getElementById("gameCanvas");
-    const ctx = canvas.getContext("2d");
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const sfxCtx = new AudioCtx();
-
-    function playSFX(type) {
-        if (sfxCtx.state === 'suspended') sfxCtx.resume();
-        const osc = sfxCtx.createOscillator();
-        const gain = sfxCtx.createGain();
-        osc.connect(gain);
-        gain.connect(sfxCtx.destination);
-        const now = sfxCtx.currentTime;
-
-        if (type === 'jump') {
-            osc.type = 'square';
-            osc.frequency.setValueAtTime(220, now);
-            osc.frequency.exponentialRampToValueAtTime(580, now + 0.15);
-            gain.gain.setValueAtTime(0.08, now);
-            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-            osc.start(now); osc.stop(now + 0.15);
-        } else if (type === 'coin') {
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(987.77, now);
-            osc.frequency.setValueAtTime(1318.51, now + 0.08);
-            gain.gain.setValueAtTime(0.1, now);
-            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
-            osc.start(now); osc.stop(now + 0.25);
-        } else if (type === 'zipline') {
-            osc.type = 'sawtooth';
-            osc.frequency.setValueAtTime(650, now);
-            osc.frequency.exponentialRampToValueAtTime(320, now + 0.9);
-            gain.gain.setValueAtTime(0.06, now);
-            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.9);
-            osc.start(now); osc.stop(now + 0.9);
-        } else if (type === 'win') {
-            const notes = [523.25, 659.25, 783.99, 1046.50];
-            notes.forEach((n, i) => {
-                const o = sfxCtx.createOscillator();
-                const g = sfxCtx.createGain();
-                o.type = 'square';
-                o.frequency.value = n;
-                g.gain.setValueAtTime(0.08, now + i*0.1);
-                g.gain.exponentialRampToValueAtTime(0.001, now + i*0.1 + 0.2);
-                o.connect(g); g.connect(sfxCtx.destination);
-                o.start(now + i*0.1); o.stop(now + i*0.1 + 0.2);
-            });
-        }
-    }
-
-    const keys = { left: false, right: false };
-    document.addEventListener("keydown", e => {
-        if (e.code === "ArrowLeft" || e.code === "KeyA") keys.left = true;
-        if (e.code === "ArrowRight" || e.code === "KeyD") keys.right = true;
-        if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") saltar();
-    });
-    document.addEventListener("keyup", e => {
-        if (e.code === "ArrowLeft" || e.code === "KeyA") keys.left = false;
-        if (e.code === "ArrowRight" || e.code === "KeyD") keys.right = false;
-    });
-
-    const groundY = 200;
-    let player = { x: 25, y: 162, w: 26, h: 34, vx: 0, vy: 0, grounded: false, onZipline: false };
-    
-    let platforms = [
-        { x: 95, y: 150, w: 75, h: 12 },
-        { x: 200, y: 108, w: 75, h: 12 },
-        { x: 140, y: 168, w: 50, h: 11 }
-    ];
-    let qBlock = { x: 118, y: 95, w: 25, h: 25, hit: false };
-    let hearts = [
-        { x: 122, y: 65, collected: false },
-        { x: 228, y: 80, collected: false },
-        { x: 330, y: 168, collected: false }
-    ];
-    let pipe = { x: 285, y: 168, w: 28, h: 32 };
-
-    const zip = { x1: 265, y1: 58, x2: 485, y2: 105, t: 0 };
-    let sparks = [];
-    let flag = { x: 495, y: 90, w: 10, h: 110 };
-    let levelClear = false;
-
-    function saltar() {
-        if (player.grounded && !levelClear && !player.onZipline) {
-            player.vy = -9.8;
-            player.grounded = false;
-            playSFX('jump');
-        }
-    }
-
-    function update() {
-        if (levelClear) return;
-
-        const readyForZip = hearts.every(h => h.collected) && qBlock.hit;
-
-        if (player.onZipline) {
-            zip.t += 0.018;
-            const zx = zip.x1 + (zip.x2 - zip.x1) * zip.t;
-            const zy = zip.y1 + (zip.y2 - zip.y1) * zip.t;
-            player.x = zx - player.w / 2;
-            player.y = zy + 6;
-
-            sparks.push({
-                x: zx, y: zy,
-                vx: (Math.random() - 0.8) * 3,
-                vy: (Math.random() - 0.5) * 3,
-                life: 15
-            });
-
-            if (zip.t >= 1) {
-                player.onZipline = false;
-                levelClear = true;
-                playSFX('win');
-                document.getElementById("statusText").innerText = "🎉 ¡LLEGASTE EN TIROLESA! AVANZA ABAJO 🎉";
-            }
-            return;
-        }
-
-        if (keys.left) player.vx = -3.5;
-        else if (keys.right) player.vx = 3.5;
-        else player.vx = 0;
-
-        player.vy += 0.52;
-        player.x += player.vx;
-        player.y += player.vy;
-
-        if (player.x < 0) player.x = 0;
-        if (player.x + player.w > 460) player.x = 460 - player.w;
-
-        player.grounded = false;
-
-        if (player.x + player.w < 385 && player.y + player.h >= groundY) {
-            player.y = groundY - player.h;
-            player.vy = 0;
-            player.grounded = true;
-        }
-        if (player.y > canvas.height) {
-            player.x = 25; player.y = 155; player.vy = 0;
-        }
-
-        platforms.forEach(p => {
-            if (player.vy >= 0 &&
-                player.x + player.w > p.x && player.x < p.x + p.w &&
-                player.y + player.h >= p.y && player.y + player.h <= p.y + p.h + 8) {
-                player.y = p.y - player.h;
-                player.vy = 0;
-                player.grounded = true;
-            }
-        });
-
-        if (player.x + player.w > pipe.x && player.x < pipe.x + pipe.w &&
-            player.y + player.h > pipe.y) {
-            if (player.vy >= 0 && player.y + player.h - player.vy <= pipe.y + 5) {
-                player.y = pipe.y - player.h;
-                player.vy = 0;
-                player.grounded = true;
-            } else if (player.vx > 0) {
-                player.x = pipe.x - player.w;
-            } else if (player.vx < 0) {
-                player.x = pipe.x + pipe.w;
-            }
-        }
-
-        if (player.vy < 0 &&
-            player.x + player.w > qBlock.x && player.x < qBlock.x + qBlock.w &&
-            player.y <= qBlock.y + qBlock.h && player.y >= qBlock.y + 8) {
-            player.vy = 2;
-            if (!qBlock.hit) {
-                qBlock.hit = true;
-                playSFX('coin');
-            }
-        }
-
-        hearts.forEach(h => {
-            if (!h.collected &&
-                player.x < h.x + 20 && player.x + player.w > h.x &&
-                player.y < h.y + 20 && player.y + player.h > h.y) {
-                h.collected = true;
-                playSFX('coin');
-            }
-        });
-
-        if (readyForZip &&
-            Math.abs((player.x + player.w/2) - zip.x1) < 25 &&
-            Math.abs(player.y - zip.y1) < 28) {
-            player.onZipline = true;
-            playSFX('zipline');
-        }
-
-        const count = hearts.filter(h => h.collected).length;
-        if (readyForZip) {
-            document.getElementById("statusText").innerText = "✨ ¡TIROLESA ACTIVA! SUBE Y SALTA AL CABLE ✨";
-        } else {
-            document.getElementById("statusText").innerText =
-                `CORAZONES: ${count}/3 | BLOQUE [?]: ${qBlock.hit ? '¡LISTO!' : 'GOLPÉALO'}`;
-        }
-    }
-
-    function draw() {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        const readyForZip = hearts.every(h => h.collected) && qBlock.hit;
-
-        // Nubes
-        ctx.fillStyle = "rgba(255,255,255,0.85)";
-        ctx.fillRect(50, 28, 50, 14); ctx.fillRect(62, 20, 26, 10);
-        ctx.fillRect(360, 32, 60, 14); ctx.fillRect(375, 22, 30, 12);
-
-        // Suelo
-        ctx.fillStyle = "#c84c0c";
-        ctx.fillRect(0, groundY, 385, 35);
-        ctx.fillRect(465, groundY, 75, 35);
-        ctx.fillStyle = "#00a800";
-        ctx.fillRect(0, groundY, 385, 7);
-        ctx.fillRect(465, groundY, 75, 7);
-
-        // Plataformas
-        ctx.fillStyle = "#e09050";
-        platforms.forEach(p => {
-            ctx.fillRect(p.x, p.y, p.w, p.h);
-            ctx.strokeStyle = "#000";
-            ctx.strokeRect(p.x, p.y, p.w, p.h);
-        });
-
-        // Tubería
-        ctx.fillStyle = "#00a800";
-        ctx.fillRect(pipe.x, pipe.y, pipe.w, pipe.h);
-        ctx.fillRect(pipe.x - 3, pipe.y, pipe.w + 6, 9);
-        ctx.strokeStyle = "#000";
-        ctx.strokeRect(pipe.x, pipe.y, pipe.w, pipe.h);
-
-        // Bloque [?]
-        ctx.fillStyle = qBlock.hit ? "#888" : "#ffd700";
-        ctx.fillRect(qBlock.x, qBlock.y, qBlock.w, qBlock.h);
-        ctx.strokeStyle = "#000";
-        ctx.strokeRect(qBlock.x, qBlock.y, qBlock.w, qBlock.h);
-        ctx.fillStyle = "#000";
-        ctx.font = "12px 'Press Start 2P'";
-        ctx.fillText(qBlock.hit ? "♥" : "?", qBlock.x + 6, qBlock.y + 18);
-
-        // Corazones
-        hearts.forEach(h => {
-            if (!h.collected) {
-                ctx.font = "17px Arial";
-                ctx.fillText("❤️", h.x, h.y + 15);
-            }
-        });
-
-        // Tirolesa
-        ctx.fillStyle = "#555";
-        ctx.fillRect(zip.x1 - 3, zip.y1, 6, 50);
-        ctx.strokeStyle = readyForZip ? "#ffd700" : "#888";
-        ctx.lineWidth = readyForZip ? 3 : 2;
-        ctx.beginPath();
-        ctx.moveTo(zip.x1, zip.y1);
-        ctx.lineTo(zip.x2, zip.y2);
-        ctx.stroke();
-        ctx.lineWidth = 1;
-
-        const poleaX = zip.x1 + (zip.x2 - zip.x1) * zip.t;
-        const poleaY = zip.y1 + (zip.y2 - zip.y1) * zip.t;
-        ctx.fillStyle = readyForZip ? "#ff7700" : "#aaa";
-        ctx.fillRect(poleaX - 6, poleaY - 5, 12, 10);
-
-        sparks.forEach((s, idx) => {
-            s.x += s.vx; s.y += s.vy; s.life--;
-            ctx.fillStyle = "#ffd700";
-            ctx.fillRect(s.x, s.y, 3, 3);
-            if (s.life <= 0) sparks.splice(idx, 1);
-        });
-
-        // Bandera
-        ctx.fillStyle = "#fff";
-        ctx.fillRect(flag.x, flag.y, 4, flag.h);
-        ctx.fillStyle = readyForZip ? "#00e676" : "#ff2a6d";
-        ctx.beginPath();
-        ctx.moveTo(flag.x + 4, flag.y);
-        ctx.lineTo(flag.x + 32, flag.y + 14);
-        ctx.lineTo(flag.x + 4, flag.y + 28);
-        ctx.fill();
-
-        // --- PERSONAJE: GORRITO NARANJA, TORSO BLANCO, PANTALÓN AZUL ---
-        // Gorrito naranja + visera
-        ctx.fillStyle = "#ff7700";
-        ctx.fillRect(player.x + 2, player.y, 22, 7);
-        ctx.fillRect(player.x + 15, player.y + 4, 12, 3);
-        // Cara
-        ctx.fillStyle = "#ffcc99";
-        ctx.fillRect(player.x + 4, player.y + 7, 18, 9);
-        // Torso blanco
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(player.x + 3, player.y + 16, 20, 9);
-        // Pantalón azul
-        ctx.fillStyle = "#0055ff";
-        ctx.fillRect(player.x + 4, player.y + 25, 18, 9);
-
-        if (levelClear) {
-            ctx.fillStyle = "rgba(0,0,0,0.75)";
-            ctx.fillRect(65, 65, 410, 85);
-            ctx.strokeStyle = "#00e676";
-            ctx.lineWidth = 4;
-            ctx.strokeRect(65, 65, 410, 85);
-            ctx.fillStyle = "#00e676";
-            ctx.font = "14px 'Press Start 2P'";
-            ctx.fillText("¡MUNDO SUPERADO!", 145, 102);
-            ctx.fillStyle = "#fff";
-            ctx.font = "9px 'Press Start 2P'";
-            ctx.fillText("CONTINÚA AL SIGUIENTE RETO ↓", 135, 128);
-        }
-    }
-
-    function loop() {
-        update();
-        draw();
-        requestAnimationFrame(loop);
-    }
-    loop();
-    </script>
-    """
-    components.html(arcade_html, height=320)
-
-    if st.button("SIGUIENTE NIVEL: LLUVIA DE AMOR 💖 ▶"):
-        st.session_state.nivel = 4
-        st.rerun()
-
-# ==========================================
-# NIVEL 4: MINIJUEGO ARCADE "LLUVIA DE AMOR" (PERSONAJE GRANDE)
-# ==========================================
-elif st.session_state.nivel == 4:
-    st.markdown("<h2>💖 NIVEL 4: LLUVIA DE AMOR 💖</h2>", unsafe_allow_html=True)
-    st.markdown(
-        "<p style='text-align:center; font-size:9px; color:#aaa; line-height:1.4; margin-bottom:6px;'>"
-        "Atrapa ❤️ (+15 pts) y 🌮 (+25 pts) hasta llegar a 100 PTS.<br>"
-        "¡Esquiva las nubes de estrés ⛈️!"
-        "</p>",
-        unsafe_allow_html=True
-    )
-
-    catch_html = """
-    <div style="text-align:center; font-family:'Press Start 2P', monospace; user-select:none;">
-        <canvas id="catchCanvas" width="540" height="235" style="border:4px solid #ff2a6d; background:#1e1e2e; max-width:100%; box-shadow: 5px 5px 0px #05d9e8;"></canvas>
+    # ==========================================
+    # SECCIÓN 1: GESTIÓN DE TICKETS (PROTOTIPO UI)
+    # ==========================================
+    if st.session_state.vista_local == "TICKETS":
+        st.markdown('<div id="ancla-tickets-top"></div>', unsafe_allow_html=True)
+        st.markdown("### GESTIÓN DE TICKETS")
+        st.markdown("<p style='color: #9ca3af; font-size: 11px;'>Control independiente de los pedidos, cápsula de días de entrega, fijado en cabecera y estado sincronizado.</p>", unsafe_allow_html=True)
         
-        <div style="margin-top:8px; display:flex; justify-content:center; gap:25px;">
-            <button ontouchstart="cKeys.left=true" ontouchend="cKeys.left=false" onmousedown="cKeys.left=true" onmouseup="cKeys.left=false"
-                style="font-family:'Press Start 2P'; background:#05d9e8; color:#000; border:3px solid #fff; padding:12px 24px; font-size:14px; cursor:pointer;">◀ IZQ</button>
-            <button ontouchstart="cKeys.right=true" ontouchend="cKeys.right=false" onmousedown="cKeys.right=true" onmouseup="cKeys.right=false"
-                style="font-family:'Press Start 2P'; background:#05d9e8; color:#000; border:3px solid #fff; padding:12px 24px; font-size:14px; cursor:pointer;">DER ▶</button>
-        </div>
-        <p id="catchScore" style="color:#00e676; font-size:11px; margin-top:8px; margin-bottom:0;">PUNTOS DE AMOR: 0 / 100</p>
-    </div>
+        if recibos:
+            total_tickets_con_items = 0
+            total_tickets_pendientes_global = 0
+            for idx_r_chk, rec_chk in enumerate(recibos):
+                t_id_chk = obtener_clave_unica_ticket(rec_chk, idx_r_chk)
+                items_chk = rec_chk.get("line_items", [])
+                if items_chk:
+                    total_tickets_con_items += 1
+                    listo_chk = True
+                    for idx_i_chk, it_chk in enumerate(items_chk):
+                        nom_chk = it_chk.get("item_name", "Producto")
+                        var_chk = it_chk.get("variant_name")
+                        if not var_chk or var_chk == "Default":
+                            var_chk = it_chk.get("option_values") or ""
+                        if isinstance(var_chk, list):
+                            var_chk = " / ".join([str(v.get("name") or v) for v in var_chk if v])
+                        v_str_chk = f" ({var_chk})" if var_chk and var_chk != "Default" and str(var_chk).strip() else ""
+                        uid_chk = f"{t_id_chk}_{idx_i_chk}_{nom_chk}{v_str_chk}"
+                        if uid_chk not in estado_global["tickets_completados_items"]:
+                            listo_chk = False
+                            break
+                    if not listo_chk:
+                        total_tickets_pendientes_global += 1
 
-    <script>
-    const cCanvas = document.getElementById("catchCanvas");
-    const cCtx = cCanvas.getContext("2d");
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const cSfx = new AudioCtx();
+            if total_tickets_pendientes_global > 0 and estado_global.get("descartar_celebracion_tickets", False):
+                estado_global["descartar_celebracion_tickets"] = False
 
-    function playCatchSFX(good) {
-        if (cSfx.state === 'suspended') cSfx.resume();
-        const osc = cSfx.createOscillator();
-        const gain = cSfx.createGain();
-        osc.connect(gain); gain.connect(cSfx.destination);
-        const now = cSfx.currentTime;
-        if (good) {
-            osc.type = 'triangle';
-            osc.frequency.setValueAtTime(587.33, now);
-            osc.frequency.setValueAtTime(880.00, now + 0.08);
-            gain.gain.setValueAtTime(0.1, now);
-            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
-        } else {
-            osc.type = 'sawtooth';
-            osc.frequency.setValueAtTime(160, now);
-            osc.frequency.exponentialRampToValueAtTime(70, now + 0.25);
-            gain.gain.setValueAtTime(0.1, now);
-            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
-        }
-        osc.start(now); osc.stop(now + 0.25);
-    }
+            todos_tickets_terminados = (total_tickets_con_items > 0 and total_tickets_pendientes_global == 0)
 
-    const cKeys = { left: false, right: false };
-    document.addEventListener("keydown", e => {
-        if (e.code === "ArrowLeft" || e.code === "KeyA") cKeys.left = true;
-        if (e.code === "ArrowRight" || e.code === "KeyD") cKeys.right = true;
-    });
-    document.addEventListener("keyup", e => {
-        if (e.code === "ArrowLeft" || e.code === "KeyA") cKeys.left = false;
-        if (e.code === "ArrowRight" || e.code === "KeyD") cKeys.right = false;
-    });
+            if todos_tickets_terminados and not estado_global.get("descartar_celebracion_tickets", False):
+                st.markdown("""
+                    <div class="celebracion-tickets-melissa">
+                        <div style="width: 58px; height: 58px; border-radius: 16px; background: rgba(52, 211, 153, 0.16); border: 2px solid #34d399; display: flex; align-items: center; justify-content: center; margin-bottom: 12px; box-shadow: 0 0 18px rgba(52, 211, 153, 0.35);">
+                            <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
+                                <polyline points="22 4 12 14.01 9 11.01"></polyline>
+                            </svg>
+                        </div>
+                        <h2 style="color: #34d399; font-weight: 900; font-size: 22px; letter-spacing: 0.6px; text-transform: uppercase; margin: 0 0 8px 0;">¡MUCHAS FELICIDADES, MELISSA!</h2>
+                        <p style="color: #f1f5f9; font-weight: 800; font-size: 15px; line-height: 1.45; max-width: 540px; margin: 0 0 8px 0;">
+                            Los pedidos de hoy han quedado completados al 100%.
+                        </p>
+                        <p style="color: #94a3b8; font-weight: 700; font-size: 12.5px; line-height: 1.4; max-width: 500px; margin: 0;">
+                            Gracias por tu dedicación, orden y gran trabajo para sacar cada pedido a tiempo. ¡Excelente jornada!
+                        </p>
+                    </div>
+                """, unsafe_allow_html=True)
 
-    // Personaje mucho más grande y visible
-    let hero = { x: 236, y: 170, w: 68, h: 58 };
-    let items = [];
-    let score = 0;
-    let frame = 0;
-    let won = false;
+                if st.button("REVISAR TICKETS", use_container_width=True, type="primary", key="btn_cerrar_celebracion_melissa"):
+                    estado_global["descartar_celebracion_tickets"] = True
+                    disparar_sync()
+                    st.rerun()
 
-    function spawnItem() {
-        const r = Math.random();
-        let tipo = { emoji: "❤️", pts: 15, good: true, speed: 2.5 };
-        if (r > 0.72) tipo = { emoji: "🌮", pts: 25, good: true, speed: 3.1 };
-        else if (r > 0.48) tipo = { emoji: "⛈️", pts: -20, good: false, speed: 2.8 };
+            else:
+                dias_activos = estado_global.get("dias_entrega_activos", ["MIÉRCOLES", "JUEVES", "VIERNES"])
+                dias_asignados = estado_global["dias_entrega_tickets"]
 
-        items.push({
-            x: Math.random() * (cCanvas.width - 45) + 10,
-            y: -20,
-            ...tipo
-        });
-    }
+                badges_conteo_dias = []
+                for d_act in dias_activos:
+                    total_d = sum(1 for d in dias_asignados.values() if d == d_act)
+                    bg_d, _ = ESTILOS_DIAS.get(d_act, ("#0284c7", "#38bdf8"))
+                    badges_conteo_dias.append(
+                        f'<span style="background: {bg_d}; color: #ffffff; padding: 3px 9px; border-radius: 6px; font-size: 10.5px; font-weight: 900;">{d_act}: {total_d}</span>'
+                    )
 
-    function updateCatch() {
-        if (won) return;
-        frame++;
-        if (frame % 42 === 0) spawnItem();
+                st.markdown(f'<div style="background: #121827; border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; padding: 8px 12px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;"><span style="font-size: 11px; font-weight: 900; color: #ffffff; letter-spacing: 0.5px;">PROGRAMACIÓN DE ENTREGAS:</span><div style="display: flex; gap: 6px; flex-wrap: wrap;">{"".join(badges_conteo_dias)}</div></div>', unsafe_allow_html=True)
 
-        if (cKeys.left) hero.x -= 5.8;
-        if (cKeys.right) hero.x += 5.8;
-        if (hero.x < 0) hero.x = 0;
-        if (hero.x + hero.w > cCanvas.width) hero.x = cCanvas.width - hero.w;
+                col_filt1, col_filt2 = st.columns(2)
+                with col_filt1:
+                    opciones_filtro = ["TODOS LOS DÍAS"] + dias_activos + ["SIN ASIGNAR"]
+                    filtro_dia_vista = st.selectbox(
+                        "Día de entrega:",
+                        options=opciones_filtro,
+                        key="filtro_vista_dias_tickets"
+                    )
+                with col_filt2:
+                    opciones_filtro_mod = ["TODAS LAS MODALIDADES", "PEDIDO EN RUTA", "PASAR A RECOGER"]
+                    filtro_mod_vista = st.selectbox(
+                        "Modalidad:",
+                        options=opciones_filtro_mod,
+                        key="filtro_vista_modalidad_tickets"
+                    )
 
-        items.forEach((it, idx) => {
-            it.y += it.speed;
-            if (it.y + 22 >= hero.y && it.y <= hero.y + hero.h &&
-                it.x + 22 >= hero.x && it.x <= hero.x + hero.w) {
-                score = Math.max(0, score + it.pts);
-                playCatchSFX(it.good);
-                items.splice(idx, 1);
-                document.getElementById("catchScore").innerText = `PUNTOS DE AMOR: ${score} / 100`;
-                if (score >= 100) {
-                    won = true;
-                    document.getElementById("catchScore").innerText = "🏆 ¡100 PUNTOS! ABRE TU CARTA ABAJO 🏆";
+                tickets_pendientes_lista = []
+                tickets_completados_lista = []
+                resumen_ruta_lineas = []
+
+                for idx_recibo, recibo in enumerate(recibos):
+                    ticket_id = obtener_clave_unica_ticket(recibo, idx_recibo)
+                    dia_ticket_actual = estado_global["dias_entrega_tickets"].get(ticket_id, "SIN ASIGNAR")
+
+                    tipo_raw = estado_global["tipos_entrega_tickets"].get(ticket_id, "PEDIDO EN RUTA")
+                    modalidad_actual = "PASAR A RECOGER" if tipo_raw in ("ENTREGA LOCAL", "PASAR A RECOGER") else "PEDIDO EN RUTA"
+
+                    if modalidad_actual == "PEDIDO EN RUTA" and (filtro_dia_vista == "TODOS LOS DÍAS" or dia_ticket_actual == filtro_dia_vista):
+                        rec_num_r = recibo.get("receipt_number", "S/N")
+                        cust_r = recibo.get("customer_name") or (recibo.get("customer", {}).get("name") if isinstance(recibo.get("customer"), dict) else "")
+                        tit_r = estado_global["titulos_personalizados_tickets"].get(ticket_id) or (cust_r.upper() if cust_r else f"TICKET #{rec_num_r}")
+                        nota_r = estado_global["notas_personalizadas_tickets"].get(ticket_id) or (recibo.get("note") or recibo.get("comment") or "").strip().upper()
+                        items_r = recibo.get("line_items", [])
+                        pzas_r = sum(int(it.get("quantity", 0)) if float(it.get("quantity", 0)).is_integer() else it.get("quantity", 0) for it in items_r)
+                        dia_tag_r = f"[{dia_ticket_actual}] " if dia_ticket_actual != "SIN ASIGNAR" else ""
+                        nota_tag_r = f" ({nota_r})" if nota_r else ""
+                        resumen_ruta_lineas.append(f"{len(resumen_ruta_lineas) + 1}. {dia_tag_r}{tit_r} · {pzas_r} pzas{nota_tag_r}")
+
+                    if filtro_dia_vista != "TODOS LOS DÍAS" and dia_ticket_actual != filtro_dia_vista:
+                        continue
+                    if filtro_mod_vista != "TODAS LAS MODALIDADES" and modalidad_actual != filtro_mod_vista:
+                        continue
+
+                    line_items = recibo.get("line_items", [])
+                    
+                    todos_listos = True
+                    if line_items:
+                        for idx_item, item in enumerate(line_items):
+                            nombre = item.get("item_name", "Producto")
+                            variante = item.get("variant_name")
+                            if not variante or variante == "Default":
+                                variante = item.get("option_values") or ""
+                            if isinstance(variante, list):
+                                variante = " / ".join([str(v.get("name") or v) for v in variante if v])
+                            
+                            var_str = f" ({variante})" if variante and variante != "Default" and str(variante).strip() else ""
+                            item_key_uid = f"{ticket_id}_{idx_item}_{nombre}{var_str}"
+                            if item_key_uid not in estado_global["tickets_completados_items"]:
+                                todos_listos = False
+                                break
+                    else:
+                        todos_listos = False
+
+                    if todos_listos and len(line_items) > 0:
+                        tickets_completados_lista.append((recibo, ticket_id))
+                    else:
+                        tickets_pendientes_lista.append((recibo, ticket_id))
+
+                # Ordenar poniendo primero los tickets fijados en cabecera
+                tickets_fijados_set = estado_global.get("tickets_fijados", set())
+                tickets_pendientes_lista.sort(key=lambda pair: 0 if pair[1] in tickets_fijados_set else 1)
+                tickets_completados_lista.sort(key=lambda pair: 0 if pair[1] in tickets_fijados_set else 1)
+
+                with st.expander(f"LISTA PARA REPARTO · EN RUTA ({len(resumen_ruta_lineas)})"):
+                    if resumen_ruta_lineas:
+                        encabezado_ruta = f"RUTA DE ENTREGA ({filtro_dia_vista}) - {len(resumen_ruta_lineas)} PEDIDOS:\n"
+                        texto_copiar_ruta = encabezado_ruta + "\n".join(resumen_ruta_lineas)
+                        st.code(texto_copiar_ruta, language=None)
+                    else:
+                        st.caption("No hay pedidos marcados como PEDIDO EN RUTA para el día seleccionado.")
+
+                st.markdown("<div style='margin-bottom: 8px;'></div>", unsafe_allow_html=True)
+
+                def renderizar_bloque_ticket(recibo, ticket_id, completado=False):
+                    receipt_number = recibo.get("receipt_number", "S/N")
+                    created_at_str = recibo.get("receipt_date") or recibo.get("created_at", "")
+                    es_ticket_manual = bool(recibo.get("es_manual", False))
+                    es_fijado = ticket_id in estado_global.get("tickets_fijados", set())
+                    
+                    customer_name = None
+                    if recibo.get("customer_name"):
+                        customer_name = recibo.get("customer_name")
+                    elif recibo.get("customer") and isinstance(recibo.get("customer"), dict):
+                        customer_name = recibo.get("customer").get("name")
+                    
+                    note_recibo_api = recibo.get("note") or recibo.get("comment") or ""
+                    nota_cliente_custom = estado_global["notas_personalizadas_tickets"].get(ticket_id, "")
+                    
+                    notas_combinadas = []
+                    if nota_cliente_custom:
+                        notas_combinadas.append(nota_cliente_custom)
+                    if note_recibo_api and note_recibo_api.strip().upper() != nota_cliente_custom:
+                        notas_combinadas.append(note_recibo_api.strip().upper())
+                    texto_nota_banner = " · ".join(notas_combinadas)
+
+                    nota_banner_html = ""
+                    if texto_nota_banner:
+                        nota_banner_html = f'<div style="margin-top: 7px; display: inline-flex; align-items: center; gap: 6px; background: rgba(251, 191, 36, 0.22); border: 1px solid rgba(253, 224, 71, 0.65); color: #fef08a; padding: 3px 10px; border-radius: 8px; font-size: 11px; font-weight: 900; letter-spacing: 0.4px; text-transform: uppercase;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg><span>{texto_nota_banner}</span></div>'
+                    
+                    titulo_custom = estado_global["titulos_personalizados_tickets"].get(ticket_id)
+                    titulo_principal = titulo_custom if titulo_custom else (customer_name.upper() if customer_name else f"TICKET {receipt_number}")
+                    etiqueta_origen = " · MANUAL" if es_ticket_manual else ""
+                    sub_detalle = f"TICKET #{receipt_number} {f'· {customer_name.upper()}' if customer_name else '· VENTA GENERAL'}{etiqueta_origen}"
+                    
+                    dia_asignado = estado_global["dias_entrega_tickets"].get(ticket_id)
+                    badge_manual_html = '<span style="background: rgba(255,255,255,0.22); color: #ffffff; border: 1px solid rgba(255,255,255,0.45); padding: 3px 8px; border-radius: 999px; font-size: 10px; font-weight: 900;">MANUAL</span>' if es_ticket_manual else ""
+                    badge_fijado_html = '<span style="background: #fbbf24; color: #0f172a; padding: 3px 8px; border-radius: 999px; font-size: 10px; font-weight: 900; letter-spacing: 0.4px;">FIJADO</span>' if es_fijado else ""
+
+                    tipo_entrega_raw = estado_global["tipos_entrega_tickets"].get(ticket_id, "PEDIDO EN RUTA")
+                    if tipo_entrega_raw in ("ENTREGA LOCAL", "PASAR A RECOGER"):
+                        tipo_entrega = "PASAR A RECOGER"
+                        icono_svg_pedido = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg>'
+                        badge_modalidad_html = '<span style="background: rgba(255, 255, 255, 0.18); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.35); padding: 3px 9px; border-radius: 999px; font-size: 10px; font-weight: 900;">PASAR A RECOGER</span>'
+                    else:
+                        tipo_entrega = "PEDIDO EN RUTA"
+                        icono_svg_pedido = '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="3" width="15" height="13" rx="1"></rect><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"></polygon><circle cx="5.5" cy="18.5" r="2.5"></circle><circle cx="18.5" cy="18.5" r="2.5"></circle></svg>'
+                        badge_modalidad_html = '<span style="background: rgba(255, 255, 255, 0.18); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.35); padding: 3px 9px; border-radius: 999px; font-size: 10px; font-weight: 900;">PEDIDO EN RUTA</span>'
+
+                    try:
+                        dt_ticket = datetime.fromisoformat(created_at_str.replace("Z", "+00:00"))
+                        hora_ticket = dt_ticket.astimezone(TZ_MEXICO).strftime("%I:%M %p")
+                    except Exception:
+                        hora_ticket = "---"
+
+                    line_items = recibo.get("line_items", [])
+                    total_items_ticket = len(line_items)
+                    listos_items_ticket = 0
+                    for idx_c, it_c in enumerate(line_items):
+                        nom_c = it_c.get("item_name", "Producto")
+                        var_c = it_c.get("variant_name")
+                        if not var_c or var_c == "Default":
+                            var_c = it_c.get("option_values") or ""
+                        if isinstance(var_c, list):
+                            var_c = " / ".join([str(v.get("name") or v) for v in var_c if v])
+                        v_str_c = f" ({var_c})" if var_c and var_c != "Default" and str(var_c).strip() else ""
+                        if f"{ticket_id}_{idx_c}_{nom_c}{v_str_c}" in estado_global["tickets_completados_items"]:
+                            listos_items_ticket += 1
+
+                    badge_progreso_html = f'<span style="background: #ffffff; color: {"#047857" if completado else "#0077ed"}; padding: 3px 10px; border-radius: 999px; font-size: 10.5px; font-weight: 900; letter-spacing: 0.4px;">{listos_items_ticket} / {total_items_ticket} LISTOS</span>'
+                    clase_hdr_proto = "ticket-proto-header-completed" if completado else "ticket-proto-header-blue"
+                    if es_fijado:
+                        clase_hdr_proto += " ticket-proto-header-pinned"
+
+                    # Cápsula flotante con etiquetitas compactas: color neutro base y solo colorido el día asignado
+                    dias_capsula_chips = []
+                    for d_cap in dias_activos:
+                        etiqueta_cap = ABREV_DIAS.get(d_cap, d_cap[:3])
+                        if d_cap == dia_asignado:
+                            bg_d_chip, _ = ESTILOS_DIAS.get(d_cap, ("#0077ed", "#60a5fa"))
+                            dias_capsula_chips.append(f'<span class="dia-chip-activo" style="background: {bg_d_chip};">{etiqueta_cap}</span>')
+                        else:
+                            dias_capsula_chips.append(f'<span class="dia-chip-base">{etiqueta_cap}</span>')
+
+                    if not dia_asignado:
+                        dias_capsula_chips.append('<span class="dia-chip-activo" style="background: #475569;">SIN DÍA</span>')
+                    else:
+                        dias_capsula_chips.append('<span class="dia-chip-base">SIN DÍA</span>')
+
+                    capsula_html = f'<div class="ticket-capsula-dias-pill">{"".join(dias_capsula_chips)}</div>'
+
+                    # HTML sin indentación inicial para evitar que Streamlit lo interprete como bloque de código plano
+                    tarjeta_cliente_html = (
+                        f'<div class="ticket-proto-wrapper">'
+                        f'<div class="{clase_hdr_proto}">'
+                        f'<div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap;">'
+                        f'<div style="display: flex; align-items: center; gap: 12px;">'
+                        f'<div style="width: 44px; height: 44px; border-radius: 14px; background: rgba(255, 255, 255, 0.18); border: 1px solid rgba(255, 255, 255, 0.35); display: flex; align-items: center; justify-content: center; flex-shrink: 0;">{icono_svg_pedido}</div>'
+                        f'<div>'
+                        f'<div style="font-weight: 900; color: #ffffff; font-size: 18px; letter-spacing: 0.4px; line-height: 1.15; text-transform: uppercase;">{titulo_principal}</div>'
+                        f'<div style="font-weight: 700; color: rgba(255, 255, 255, 0.88); font-size: 11px; margin-top: 3px;">{sub_detalle} · {hora_ticket}</div>'
+                        f'{nota_banner_html}'
+                        f'</div>'
+                        f'</div>'
+                        f'<div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">'
+                        f'{badge_fijado_html}{badge_manual_html}{badge_progreso_html}{badge_modalidad_html}'
+                        f'</div>'
+                        f'</div>'
+                        f'</div>'
+                        f'{capsula_html}'
+                        f'</div>'
+                    )
+
+                    with st.container():
+                        st.markdown(tarjeta_cliente_html, unsafe_allow_html=True)
+
+                        # Barra de acciones rápidas: Fijar arriba + Configurar Pedido (donde se elige el día)
+                        col_act1, col_act2 = st.columns([0.34, 0.66])
+                        with col_act1:
+                            pin_cls = f"pin-btn-{ticket_id}"
+                            bg_pin = "#f59e0b" if es_fijado else "#f1f5f9"
+                            txt_pin = "#ffffff" if es_fijado else "#0f172a"
+                            brd_pin = "#d97706" if es_fijado else "#cbd5e1"
+                            st.markdown(
+                                f'<style>'
+                                f'div.element-container:has(.{pin_cls}) + div.element-container button {{ background-color: {bg_pin} !important; background: {bg_pin} !important; color: {txt_pin} !important; border: 1.5px solid {brd_pin} !important; height: 38px !important; min-height: 38px !important; border-radius: 12px !important; }}'
+                                f'div.element-container:has(.{pin_cls}) + div.element-container button p {{ color: {txt_pin} !important; font-size: 11.5px !important; }}'
+                                f'</style>'
+                                f'<div class="pin-btn-anchor {pin_cls}"></div>',
+                                unsafe_allow_html=True
+                            )
+                            lbl_pin = "FIJADO ARRIBA" if es_fijado else "FIJAR TICKET"
+                            if st.button(lbl_pin, key=f"btn_pin_{ticket_id}", use_container_width=True):
+                                alternar_fijar_ticket(ticket_id)
+                                st.rerun()
+
+                        with col_act2:
+                            opciones_dias = ["SIN ASIGNAR"] + dias_activos
+                            if dia_asignado and dia_asignado not in opciones_dias:
+                                opciones_dias.append(dia_asignado)
+                            idx_dia = opciones_dias.index(dia_asignado) if dia_asignado in opciones_dias else 0
+
+                            opciones_modalidad = ["PEDIDO EN RUTA", "PASAR A RECOGER"]
+                            idx_mod = opciones_modalidad.index(tipo_entrega) if tipo_entrega in opciones_modalidad else 0
+
+                            contenedor_opc = st.popover(f"CONFIGURAR PEDIDO · #{receipt_number}", use_container_width=True) if hasattr(st, "popover") else st.expander(f"CONFIGURAR PEDIDO · #{receipt_number}")
+                            with contenedor_opc:
+                                st.markdown("<div style='font-size: 11px; font-weight: 800; color: #9ca3af; margin-bottom: 3px;'>DÍA DE ENTREGA:</div>", unsafe_allow_html=True)
+                                st.selectbox(
+                                    f"Día entrega {ticket_id}",
+                                    options=opciones_dias,
+                                    index=idx_dia,
+                                    key=f"select_dia_ticket_{ticket_id}",
+                                    label_visibility="collapsed",
+                                    on_change=asignar_dia_ticket_callback,
+                                    args=(ticket_id,)
+                                )
+
+                                st.markdown("<div style='font-size: 11px; font-weight: 800; color: #9ca3af; margin-top: 10px; margin-bottom: 3px;'>MODALIDAD DE ENTREGA:</div>", unsafe_allow_html=True)
+                                st.selectbox(
+                                    f"Modalidad entrega {ticket_id}",
+                                    options=opciones_modalidad,
+                                    index=idx_mod,
+                                    key=f"select_tipo_entrega_{ticket_id}",
+                                    label_visibility="collapsed",
+                                    on_change=asignar_tipo_entrega_callback,
+                                    args=(ticket_id,)
+                                )
+
+                                st.markdown("<div style='font-size: 11px; font-weight: 800; color: #9ca3af; margin-top: 10px; margin-bottom: 3px;'>ALIAS Y NOTA DEL CLIENTE:</div>", unsafe_allow_html=True)
+                                with st.form(key=f"form_title_{ticket_id}"):
+                                    nuevo_nombre_ticket = st.text_input(
+                                        "Nombre o alias del cliente:",
+                                        value=titulo_custom if titulo_custom else (customer_name if customer_name else ""),
+                                        placeholder="Ej. MOSTACHO",
+                                        key=f"input_alias_{ticket_id}"
+                                    )
+                                    nueva_nota_cliente = st.text_input(
+                                        "Nota especial (ej. SIN SALSA, CON SALSA):",
+                                        value=nota_cliente_custom,
+                                        placeholder="Ej. SIN SALSA",
+                                        key=f"input_nota_cliente_{ticket_id}"
+                                    )
+                                    btn_guardar_datos_cliente = st.form_submit_button("GUARDAR DATOS", use_container_width=True)
+
+                                    if btn_guardar_datos_cliente:
+                                        if nuevo_nombre_ticket.strip():
+                                            estado_global["titulos_personalizados_tickets"][ticket_id] = nuevo_nombre_ticket.strip().upper()
+                                        else:
+                                            estado_global["titulos_personalizados_tickets"].pop(ticket_id, None)
+
+                                        if nueva_nota_cliente.strip():
+                                            estado_global["notas_personalizadas_tickets"][ticket_id] = nueva_nota_cliente.strip().upper()
+                                        else:
+                                            estado_global["notas_personalizadas_tickets"].pop(ticket_id, None)
+
+                                        disparar_sync()
+                                        st.toast("Datos del pedido guardados")
+                                        st.rerun()
+
+                        # Preparar artículos con orden tipo carrusel: pendientes arriba, terminados abajo
+                        items_pendientes_ticket = []
+                        items_terminados_ticket = []
+
+                        for idx_item, item in enumerate(line_items):
+                            nombre = item.get("item_name", "Producto")
+                            cantidad = item.get("quantity", 0)
+                            
+                            variante = item.get("variant_name")
+                            if not variante or variante == "Default":
+                                variante = item.get("option_values") or ""
+                            if isinstance(variante, list):
+                                variante = " / ".join([str(v.get("name") or v) for v in variante if v])
+
+                            var_str = f" ({variante})" if variante and variante != "Default" and str(variante).strip() else ""
+                            nombre_completo = f"{nombre}{var_str}"
+                            cant_num = int(cantidad) if float(cantidad).is_integer() else cantidad
+                            item_key_uid = f"{ticket_id}_{idx_item}_{nombre_completo}"
+                            esta_listo = item_key_uid in estado_global["tickets_completados_items"]
+
+                            dato_item = (idx_item, nombre_completo, cant_num, item_key_uid, esta_listo)
+                            if esta_listo:
+                                items_terminados_ticket.append(dato_item)
+                            else:
+                                items_pendientes_ticket.append(dato_item)
+
+                        items_ordenados_carrusel = items_pendientes_ticket + items_terminados_ticket
+                        mostro_separador_carrusel = False
+
+                        for idx_item, nombre_completo, cant_num, item_key_uid, esta_listo in items_ordenados_carrusel:
+                            if esta_listo and items_pendientes_ticket and not mostro_separador_carrusel:
+                                mostro_separador_carrusel = True
+                                st.markdown('<div style="display: flex; align-items: center; gap: 8px; margin: 6px 0 8px 0;"><div style="flex: 1; height: 1px; background: rgba(52, 211, 153, 0.45);"></div><span style="font-size: 9.5px; font-weight: 900; color: #34d399; letter-spacing: 0.6px; text-transform: uppercase;">LISTOS EN ESTE TICKET</span><div style="flex: 1; height: 1px; background: rgba(52, 211, 153, 0.45);"></div></div>', unsafe_allow_html=True)
+
+                            es_urgente_prod = nombre_completo in estado_global["urgentes_activos"]
+                            colab_asignado_tablero = estado_global["asignaciones_productos"].get(nombre_completo)
+                            tiempo_creacion = estado_global["tiempos_creacion_manual"].get(nombre_completo, 0)
+                            es_nuevo_azul = (ahora_epoch - tiempo_creacion < 30) and not esta_listo
+
+                            sufijo_colab = f" · {colab_asignado_tablero}" if colab_asignado_tablero else ""
+                            btn_text = f"{cant_num}X {nombre_completo}{sufijo_colab}"
+
+                            if esta_listo:
+                                bg_btn = "#047857"
+                                border_btn = "1.5px solid #34d399"
+                                estilo_tachado_css = "text-decoration: line-through !important; text-decoration-thickness: 2.5px !important; text-decoration-color: rgba(255, 255, 255, 0.9) !important; opacity: 0.85 !important;"
+                            elif es_nuevo_azul:
+                                bg_btn = "#0077ed"
+                                border_btn = "2px solid #ffffff"
+                                estilo_tachado_css = ""
+                            elif es_urgente_prod:
+                                bg_btn = "#b91c1c"
+                                border_btn = "2px solid #fbbf24"
+                                estilo_tachado_css = ""
+                            elif colab_asignado_tablero:
+                                bg_btn = "#ea580c"
+                                border_btn = "1.5px solid rgba(251, 146, 60, 0.9)"
+                                estilo_tachado_css = ""
+                            else:
+                                bg_btn = "#dc2626"
+                                border_btn = "1.5px solid rgba(239, 68, 68, 0.7)"
+                                estilo_tachado_css = ""
+
+                            bg_urg_btn = "#b45309" if es_urgente_prod else "#162033"
+                            border_urg_btn = "2px solid #fbbf24" if es_urgente_prod else "1.5px solid rgba(255, 255, 255, 0.25)"
+
+                            col_t1, col_t2 = st.columns([0.73, 0.27], vertical_alignment="center")
+                            
+                            with col_t1:
+                                anchor_cls = f"espejo-btn-{ticket_id}-{idx_item}"
+                                st.markdown(f'<style>div.element-container:has(.{anchor_cls}) + div.element-container button {{ background-color: {bg_btn} !important; background: {bg_btn} !important; border: {border_btn} !important; color: #ffffff !important; min-height: 66px !important; height: 100% !important; padding: 14px 16px !important; }} div.element-container:has(.{anchor_cls}) + div.element-container button p {{ font-size: 17px !important; line-height: 1.28 !important; {estilo_tachado_css} }}</style><div class="espejo-anchor-hidden {anchor_cls}"></div>', unsafe_allow_html=True)
+
+                                if st.button(btn_text, key=f"btn_toggle_item_{item_key_uid}", use_container_width=True):
+                                    if esta_listo:
+                                        estado_global["tickets_completados_items"].discard(item_key_uid)
+                                    else:
+                                        estado_global["tickets_completados_items"].add(item_key_uid)
+                                    estado_global["descartar_celebracion_tickets"] = False
+                                    disparar_sync()
+                                    st.rerun()
+
+                            with col_t2:
+                                anchor_urg_cls = f"espejo-urg-{ticket_id}-{idx_item}"
+                                st.markdown(f'<style>div.element-container:has(.{anchor_urg_cls}) + div.element-container button {{ background-color: {bg_urg_btn} !important; background: {bg_urg_btn} !important; border: {border_urg_btn} !important; color: #ffffff !important; min-height: 66px !important; height: 100% !important; padding: 14px 8px !important; }} div.element-container:has(.{anchor_urg_cls}) + div.element-container button p {{ font-size: 13px !important; }}</style><div class="espejo-anchor-hidden {anchor_urg_cls}"></div>', unsafe_allow_html=True)
+
+                                urg_label = "🔥 URGENTE" if es_urgente_prod else "NORMAL"
+                                if st.button(urg_label, key=f"btn_urg_{item_key_uid}", use_container_width=True):
+                                    alternar_urgente(nombre_completo)
+                                    st.rerun()
+
+                        st.markdown('<div style="border-bottom: 2px dashed rgba(56, 189, 248, 0.3); margin: 18px 0 20px 0;"></div>', unsafe_allow_html=True)
+
+                if tickets_pendientes_lista:
+                    st.markdown('<div id="seccion-pendientes-tickets"></div>', unsafe_allow_html=True)
+                    st.markdown("#### Pendientes")
+                    for recibo, ticket_id in tickets_pendientes_lista:
+                        renderizar_bloque_ticket(recibo, ticket_id, completado=False)
+                elif (filtro_dia_vista != "TODOS LOS DÍAS" or filtro_mod_vista != "TODAS LAS MODALIDADES") and not tickets_completados_lista:
+                    st.info("No hay tickets que coincidan con el filtro seleccionado.")
+
+                st.markdown("#### Agregar Nota")
+                with st.form("form_nota_rapida_tickets", clear_on_submit=True):
+                    nueva_nota_txt = st.text_input("Nota para el carrusel:")
+                    btn_enviar_nota_ticket = st.form_submit_button("Publicar", use_container_width=True)
+
+                    if btn_enviar_nota_ticket and nueva_nota_txt.strip():
+                        estado_global["notas_tablero"].append(nueva_nota_txt.strip().upper())
+                        disparar_sync()
+                        st.toast("Publicado")
+                        st.rerun()
+
+                if tickets_completados_lista:
+                    st.markdown("<div style='margin-top: 24px;'></div>", unsafe_allow_html=True)
+                    st.markdown("#### PEDIDOS COMPLETADOS")
+                    for recibo, ticket_id in tickets_completados_lista:
+                        renderizar_bloque_ticket(recibo, ticket_id, completado=True)
+
+                # Botón FAB flotante con conteo de tickets pendientes
+                st.markdown(f'<a href="#ancla-tickets-top" class="fab-pendientes-floating" title="Ir arriba a los tickets pendientes"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"></path><rect x="9" y="3" width="6" height="4" rx="1"></rect></svg><span>PENDIENTES</span><span class="fab-badge-count">{total_tickets_pendientes_global}</span></a>', unsafe_allow_html=True)
+
+        else:
+            st.info("Sin tickets en este periodo.")
+
+    # ==========================================
+    # SECCIÓN 2: AJUSTES
+    # ==========================================
+    elif st.session_state.vista_local == "AJUSTES":
+        st.markdown("### AJUSTES Y CONFIGURACIÓN")
+        st.markdown("---")
+
+        # CREAR Y ADMINISTRAR TICKETS MANUALES (FUERA DE LOYVERSE)
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px;">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#c084fc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg>
+                <h4 style="margin: 0; font-size: 14px; font-weight: 800; color: #ffffff;">TICKETS MANUALES (FUERA DE LOYVERSE)</h4>
+            </div>
+            <p style="color: #9ca3af; font-size: 11px; margin-bottom: 8px;">Crea pedidos externos (WhatsApp, teléfono o directos). Se reflejan automáticamente tanto en Gestión de Tickets como en el Tablero de Producción.</p>
+        """, unsafe_allow_html=True)
+
+        dias_activos_cfg = estado_global.get("dias_entrega_activos", ["MIÉRCOLES", "JUEVES", "VIERNES"])
+        with st.form("form_crear_ticket_manual", clear_on_submit=True):
+            col_tm1, col_tm2 = st.columns(2)
+            with col_tm1:
+                cliente_tm = st.text_input("Nombre o alias del cliente:", placeholder="Ej. TIENDA LA ESPERANZA")
+            with col_tm2:
+                dia_tm = st.selectbox("Día de entrega:", options=["SIN ASIGNAR"] + dias_activos_cfg)
+
+            col_tm3, col_tm4 = st.columns(2)
+            with col_tm3:
+                modalidad_tm = st.selectbox("Modalidad de entrega:", options=["PEDIDO EN RUTA", "PASAR A RECOGER"])
+            with col_tm4:
+                nota_tm = st.text_input("Nota especial (opcional):", placeholder="Ej. ENTREGAR ANTES DE LAS 2 PM")
+
+            productos_tm_txt = st.text_area(
+                "Productos del pedido (uno por renglón, ej. 3x Fritura con chile):",
+                placeholder="3x Fritura con chile\n2x Fritura de cuadro\n1x Cacahuate japonés",
+                height=110
+            )
+            btn_crear_ticket_manual = st.form_submit_button("CREAR TICKET MANUAL", use_container_width=True)
+
+            if btn_crear_ticket_manual:
+                items_parseados = parsear_lineas_productos_manuales(productos_tm_txt)
+                if not cliente_tm.strip():
+                    st.warning("Escribe el nombre o alias del cliente.")
+                elif not items_parseados:
+                    st.warning("Agrega al menos un producto válido (ejemplo: 2x Fritura con chile).")
+                else:
+                    nuevo_id_tm = f"manual_{int(time.time() * 1000)}"
+                    folio_tm = f"M-{len(estado_global['tickets_manuales']) + 1:02d}"
+                    ahora_utc_tm = datetime.now(timezone.utc)
+                    nombre_cli_upper = cliente_tm.strip().upper()
+                    nota_tm_upper = nota_tm.strip().upper()
+
+                    nuevo_recibo_manual = {
+                        "id": nuevo_id_tm,
+                        "receipt_number": folio_tm,
+                        "customer_name": nombre_cli_upper,
+                        "created_at": ahora_utc_tm.isoformat(),
+                        "receipt_date": ahora_utc_tm.isoformat(),
+                        "note": nota_tm_upper,
+                        "line_items": items_parseados,
+                        "es_manual": True
+                    }
+                    estado_global["tickets_manuales"].append(nuevo_recibo_manual)
+                    estado_global["titulos_personalizados_tickets"][nuevo_id_tm] = nombre_cli_upper
+                    if nota_tm_upper:
+                        estado_global["notas_personalizadas_tickets"][nuevo_id_tm] = nota_tm_upper
+                    if dia_tm != "SIN ASIGNAR":
+                        estado_global["dias_entrega_tickets"][nuevo_id_tm] = dia_tm
+                    estado_global["tipos_entrega_tickets"][nuevo_id_tm] = modalidad_tm
+                    estado_global["descartar_celebracion"] = False
+                    estado_global["descartar_celebracion_tickets"] = False
+                    disparar_sync()
+                    st.toast(f"Ticket manual {folio_tm} creado")
+                    st.rerun()
+
+        if estado_global.get("tickets_manuales"):
+            for idx_tm, t_man_item in enumerate(list(estado_global["tickets_manuales"])):
+                tm_id = t_man_item["id"]
+                tm_folio = t_man_item.get("receipt_number", "M-00")
+                tm_cli = estado_global["titulos_personalizados_tickets"].get(tm_id, t_man_item.get("customer_name", "CLIENTE"))
+                tm_items = t_man_item.get("line_items", [])
+                resumen_it_tm = ", ".join([f"{it['quantity']}x {it['item_name']}" for it in tm_items])
+
+                with st.expander(f"Ticket Manual #{tm_folio} · {tm_cli}"):
+                    st.caption(f"Artículos: {resumen_it_tm}")
+                    if st.button("Eliminar ticket manual", key=f"del_tm_{tm_id}", use_container_width=True):
+                        estado_global["tickets_manuales"] = [t for t in estado_global["tickets_manuales"] if t.get("id") != tm_id]
+                        estado_global["tickets_fijados"].discard(tm_id)
+                        estado_global["titulos_personalizados_tickets"].pop(tm_id, None)
+                        estado_global["notas_personalizadas_tickets"].pop(tm_id, None)
+                        estado_global["dias_entrega_tickets"].pop(tm_id, None)
+                        estado_global["tipos_entrega_tickets"].pop(tm_id, None)
+                        estado_global["tickets_completados_items"] = {
+                            k for k in estado_global["tickets_completados_items"] if not k.startswith(f"{tm_id}_")
+                        }
+                        disparar_sync()
+                        st.toast("Ticket manual eliminado")
+                        st.rerun()
+
+        st.markdown("---")
+
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
+                <h4 style="margin: 0; font-size: 14px; font-weight: 800; color: #ffffff;">REPORTE Y RENDIMIENTO DE COLABORADORES</h4>
+            </div>
+        """, unsafe_allow_html=True)
+        
+        conteo_colab = {colab: 0 for colab in estado_global["colaboradores"]}
+        desglose_productos_colab = {colab: [] for colab in estado_global["colaboradores"]}
+        
+        for prod, colab_asig in estado_global["asignaciones_productos"].items():
+            if colab_asig in conteo_colab:
+                cant_prod = conteo_productos.get(prod, 1)
+                piezas_item = 1 if prod in infinitos_activos else cant_prod
+                conteo_colab[colab_asig] += piezas_item
+                desglose_productos_colab[colab_asig].append(f"{piezas_item}x {prod}")
+
+        total_general_piezas = sum(conteo_colab.values()) if sum(conteo_colab.values()) > 0 else 1
+        ranking_ordenado = sorted(conteo_colab.items(), key=lambda x: x[1], reverse=True)
+        
+        for pos, (nombre_colab, total_piezas) in enumerate(ranking_ordenado):
+            if pos == 0:
+                medalla = "👑 1.º LUGAR"
+                estilo_tarjeta = "background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%); border: 2px solid #fbbf24; box-shadow: 0 0 15px rgba(251, 191, 36, 0.3);"
+                color_texto_num = "#fbbf24"
+            elif pos == 1:
+                medalla = "🥈 2.º LUGAR"
+                estilo_tarjeta = "background: #121827; border: 1px solid rgba(255,255,255,0.15);"
+                color_texto_num = "#94a3b8"
+            elif pos == 2:
+                medalla = "🥉 3.º LUGAR"
+                estilo_tarjeta = "background: #121827; border: 1px solid rgba(255,255,255,0.08);"
+                color_texto_num = "#b45309"
+            else:
+                medalla = f"#{pos+1}"
+                estilo_tarjeta = "background: #121827; border: 1px solid rgba(255,255,255,0.06);"
+                color_texto_num = "#9ca3af"
+
+            productos_asignados_str = ", ".join(desglose_productos_colab[nombre_colab]) if desglose_productos_colab[nombre_colab] else "Sin asignaciones registradas"
+            pct_colab = int((total_piezas / total_general_piezas) * 100)
+            
+            st.markdown(f"""
+                <div style='{estilo_tarjeta} border-radius: 10px; padding: 10px 12px; margin-bottom: 8px;'>
+                    <div style='display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;'>
+                        <span style='font-size: 12px; font-weight: 800; color: #ffffff;'>{medalla} - {nombre_colab}</span>
+                        <span style='font-size: 12px; font-weight: 900; color: {color_texto_num};'>{total_piezas} pzas ({pct_colab}%)</span>
+                    </div>
+                    <div style='width: 100%; background: #1f2937; height: 6px; border-radius: 3px; overflow: hidden; margin-bottom: 6px;'>
+                        <div style='width: {pct_colab}%; background: linear-gradient(90deg, #0077ed 0%, #38bdf8 100%); height: 100%; border-radius: 3px;'></div>
+                    </div>
+                    <div style='font-size: 10px; color: #9ca3af; font-weight: 700;'>Productos: {productos_asignados_str}</div>
+                </div>
+            """, unsafe_allow_html=True)
+
+        st.markdown("---")
+
+        # NOTIFICACIONES SONORAS
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 4px;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
+                <h4 style="margin: 0; font-size: 14px; font-weight: 800; color: #ffffff;">ALERTAS Y SONIDO</h4>
+            </div>
+        """, unsafe_allow_html=True)
+
+        col_snd1, col_snd2 = st.columns([0.7, 0.3])
+        with col_snd1:
+            st.checkbox(
+                "Activar sonido al recibir un ticket nuevo de Loyverse",
+                value=estado_global.get("sonido_nuevo_ticket", True),
+                key="chk_sonido_nuevo_ticket",
+                on_change=toggle_sonido_callback
+            )
+        with col_snd2:
+            if st.button("Probar sonido", use_container_width=True):
+                reproducir_alerta_nuevo_pedido()
+
+        st.markdown("---")
+
+        # CONFIGURACIÓN DE DÍAS DE ENTREGA DESBLOQUEABLES
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 4px;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+                <h4 style="margin: 0; font-size: 14px; font-weight: 800; color: #ffffff;">DÍAS DE ENTREGA ACTIVOS</h4>
+            </div>
+            <p style="color: #9ca3af; font-size: 11px; margin-bottom: 8px;">Marca o desmarca los días que deseas habilitar en Gestión de Tickets (se guardan al instante):</p>
+        """, unsafe_allow_html=True)
+
+        dias_actuales = estado_global.get("dias_entrega_activos", ["MIÉRCOLES", "JUEVES", "VIERNES"])
+        cols_dias_chk = st.columns(4)
+        for idx_d, dia_nombre in enumerate(TODOS_LOS_DIAS_SEMANA):
+            with cols_dias_chk[idx_d % 4]:
+                st.checkbox(
+                    dia_nombre,
+                    value=(dia_nombre in dias_actuales),
+                    key=f"chk_dia_activo_{dia_nombre}",
+                    on_change=toggle_dia_activo_callback,
+                    args=(dia_nombre,)
+                )
+
+        st.markdown("---")
+
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
+                <h4 style="margin: 0; font-size: 14px; font-weight: 800; color: #ffffff;">NOTAS DEL TABLERO</h4>
+            </div>
+        """, unsafe_allow_html=True)
+        
+        with st.form("form_notas_tablero", clear_on_submit=True):
+            nueva_nota_ajustes = st.text_input("Nueva nota:")
+            btn_add_nota = st.form_submit_button("Agregar", use_container_width=True)
+
+            if btn_add_nota and nueva_nota_ajustes.strip():
+                estado_global["notas_tablero"].append(nueva_nota_ajustes.strip().upper())
+                disparar_sync()
+                st.toast("Agregada")
+                st.rerun()
+
+        if estado_global["notas_tablero"]:
+            for idx_n, nota_act in enumerate(estado_global["notas_tablero"]):
+                with st.expander(f"Nota {idx_n + 1}: {nota_act[:30]}..."):
+                    with st.form(key=f"form_edit_nota_{idx_n}"):
+                        nota_editada_txt = st.text_input("Editar:", value=nota_act)
+                        col_ne1, col_ne2 = st.columns(2)
+                        with col_ne1:
+                            btn_guardar_nota = st.form_submit_button("GUARDAR", use_container_width=True)
+                        with col_ne2:
+                            btn_borrar_nota = st.form_submit_button("BORRAR", use_container_width=True)
+
+                        if btn_guardar_nota and nota_editada_txt.strip():
+                            estado_global["notas_tablero"][idx_n] = nota_editada_txt.strip().upper()
+                            disparar_sync()
+                            st.rerun()
+                        if btn_borrar_nota:
+                            estado_global["notas_tablero"].pop(idx_n)
+                            disparar_sync()
+                            st.rerun()
+
+        st.markdown("---")
+
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                <h4 style="margin: 0; font-size: 14px; font-weight: 800; color: #ffffff;">PRODUCTOS MANUALES</h4>
+            </div>
+        """, unsafe_allow_html=True)
+        
+        with st.form("form_agregar_manual", clear_on_submit=True):
+            nombre_manual = st.text_input("Nombre")
+            col_chk1, col_chk2 = st.columns(2)
+            with col_chk1:
+                es_infinito_nuevo = st.checkbox("Infinito")
+            with col_chk2:
+                es_urgente_nuevo = st.checkbox("Urgente")
+            cantidad_manual = st.number_input("Cantidad", min_value=1, value=1, step=1)
+            submit_manual = st.form_submit_button("Agregar")
+            
+            if submit_manual and nombre_manual.strip():
+                prod_key = nombre_manual.strip().upper()
+                estado_global["productos_manuales_global"][prod_key] = {
+                    "cantidad": int(cantidad_manual),
+                    "infinito": es_infinito_nuevo,
+                    "urgente": es_urgente_nuevo
                 }
-            } else if (it.y > cCanvas.height) {
-                items.splice(idx, 1);
-            }
-        });
-    }
+                estado_global["tiempos_creacion_manual"][prod_key] = time.time()
+                if es_urgente_nuevo:
+                    estado_global["urgentes_activos"].add(prod_key)
+                disparar_sync()
+                st.rerun()
 
-    function drawCatch() {
-        cCtx.clearRect(0, 0, cCanvas.width, cCanvas.height);
+        if estado_global["productos_manuales_global"]:
+            for p_nombre, p_datos in list(estado_global["productos_manuales_global"].items()):
+                p_cant = p_datos.get("cantidad", 1) if isinstance(p_datos, dict) else p_datos
+                p_inf = p_datos.get("infinito", False) if isinstance(p_datos, dict) else False
+                p_urg = p_nombre in estado_global["urgentes_activos"]
+                
+                with st.expander(f"Editar {p_nombre}"):
+                    with st.form(key=f"form_edit_{p_nombre}"):
+                        nuevo_urg_val = st.checkbox("Urgente", value=p_urg, key=f"urg_{p_nombre}")
+                        nuevo_inf_val = st.checkbox("Infinito", value=p_inf, key=f"inf_{p_nombre}")
+                        nueva_cant_val = st.number_input("Cantidad", min_value=1, value=p_cant, step=1, key=f"cant_{p_nombre}")
+                        
+                        col_e1, col_e2 = st.columns(2)
+                        with col_e1:
+                            btn_aceptar_edit = st.form_submit_button("Guardar")
+                        with col_e2:
+                            btn_borrar_item = st.form_submit_button("Borrar")
 
-        // Estrellitas de fondo
-        cCtx.fillStyle = "rgba(255,255,255,0.25)";
-        for (let i = 0; i < 15; i++) {
-            cCtx.fillRect((i * 73) % 540, (i * 41 + frame) % 235, 2, 2);
-        }
+                        if btn_aceptar_edit:
+                            estado_global["productos_manuales_global"][p_nombre] = {
+                                "cantidad": int(nueva_cant_val),
+                                "infinito": nuevo_inf_val,
+                                "urgente": nuevo_urg_val
+                            }
+                            if nuevo_urg_val:
+                                estado_global["urgentes_activos"].add(p_nombre)
+                            else:
+                                estado_global["urgentes_activos"].discard(p_nombre)
+                            disparar_sync()
+                            st.rerun()
 
-        // --- PERSONAJE GRANDE: GORRITO NARANJA, TORSO BLANCO, PANTALÓN AZUL ---
-        // Gorrito naranja + visera
-        cCtx.fillStyle = "#ff7700";
-        cCtx.fillRect(hero.x + 14, hero.y, 40, 11);
-        cCtx.fillRect(hero.x + 42, hero.y + 6, 16, 5);
-        // Cara + ojos pixel
-        cCtx.fillStyle = "#ffcc99";
-        cCtx.fillRect(hero.x + 17, hero.y + 11, 34, 15);
-        cCtx.fillStyle = "#000";
-        cCtx.fillRect(hero.x + 38, hero.y + 15, 4, 5);
-        // Torso blanco (playera + brazos abiertos para atrapar)
-        cCtx.fillStyle = "#ffffff";
-        cCtx.fillRect(hero.x + 4, hero.y + 26, 60, 16);
-        cCtx.strokeStyle = "#ccc";
-        cCtx.strokeRect(hero.x + 4, hero.y + 26, 60, 16);
-        // Pantalón azul + zapatos
-        cCtx.fillStyle = "#0055ff";
-        cCtx.fillRect(hero.x + 16, hero.y + 42, 36, 14);
-        cCtx.fillStyle = "#8b4513";
-        cCtx.fillRect(hero.x + 12, hero.y + 54, 16, 4);
-        cCtx.fillRect(hero.x + 40, hero.y + 54, 16, 4);
+                        if btn_borrar_item:
+                            estado_global["productos_manuales_global"].pop(p_nombre, None)
+                            estado_global["tiempos_creacion_manual"].pop(p_nombre, None)
+                            estado_global["cantidades_previas_productos"].pop(p_nombre, None)
+                            estado_global["completados"].discard(p_nombre)
+                            estado_global["cantidades_al_completar"].pop(p_nombre, None)
+                            estado_global["asignaciones_productos"].pop(p_nombre, None)
+                            estado_global["urgentes_activos"].discard(p_nombre)
+                            disparar_sync()
+                            st.rerun()
 
-        // Objetos cayendo
-        cCtx.font = "24px Arial";
-        items.forEach(it => {
-            cCtx.fillText(it.emoji, it.x, it.y + 22);
-        });
+        st.markdown("---")
 
-        if (won) {
-            cCtx.fillStyle = "rgba(0,0,0,0.78)";
-            cCtx.fillRect(65, 65, 410, 88);
-            cCtx.strokeStyle = "#ffd700";
-            cCtx.lineWidth = 4;
-            cCtx.strokeRect(65, 65, 410, 88);
-            cCtx.fillStyle = "#ffd700";
-            cCtx.font = "14px 'Press Start 2P'";
-            cCtx.fillText("¡CORAZÓN LLENO!", 155, 104);
-            cCtx.fillStyle = "#05d9e8";
-            cCtx.font = "9px 'Press Start 2P'";
-            cCtx.fillText("PRESIONA 'ABRIR CARTA FINAL' ↓", 125, 130);
-        }
-    }
-
-    function loopCatch() {
-        updateCatch();
-        drawCatch();
-        requestAnimationFrame(loopCatch);
-    }
-    loopCatch();
-    </script>
-    """
-    components.html(catch_html, height=320)
-
-    if st.button("ABRIR CARTA FINAL 💌"):
-        st.session_state.nivel = 5
-        st.rerun()
-
-# ==========================================
-# NIVEL 5: CARTA, FUEGOS ARTIFICIALES Y FANFARRIA FINAL
-# ==========================================
-elif st.session_state.nivel == 5:
-    st.markdown("<h2>🏆 MISIÓN COMPLETADA 🏆</h2>", unsafe_allow_html=True)
-    st.markdown(f"<div class='retro-box' style='margin-bottom:10px;'>{CARTA_FINAL}</div>", unsafe_allow_html=True)
-    
-    html_pregunta = f"""
-    <div id="boxFinal" style="text-align:center; font-family:'Press Start 2P', monospace; color:white; background:#1e1e2e; padding:18px 14px; border:4px solid #ff2a6d; height:290px; position:relative; overflow:hidden;">
-        <canvas id="fireworksCanvas" width="560" height="330" style="position:absolute; top:0; left:0; width:100%; height:100%; pointer-events:none; z-index:1;"></canvas>
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
+                <h4 style="margin: 0; font-size: 14px; font-weight: 800; color: #ffffff;">COLABORADORES</h4>
+            </div>
+        """, unsafe_allow_html=True)
         
-        <div style="position:relative; z-index:2;">
-            <p style="font-size:15px; line-height:1.5; color:#05d9e8; margin: 4px 0 10px 0; text-shadow: 2px 2px #000;">{PREGUNTA_PRINCIPAL}</p>
-            <p style="font-size:10px; line-height:1.5; color:#ffffff; margin: 0 0 18px 0;">{PREGUNTA_DETALLE}</p>
+        with st.form("form_colaboradores", clear_on_submit=False):
+            colab_inputs = []
+            for idx_c in range(st.session_state.num_campos_colab):
+                nombre_actual = estado_global["colaboradores"][idx_c] if idx_c < len(estado_global["colaboradores"]) else ""
+                c_in = st.text_input(f"Colaborador {idx_c + 1}", value=nombre_actual, key=f"input_colab_{idx_c}")
+                colab_inputs.append(c_in)
             
-            <button onclick="aceptar()" style="font-family:'Press Start 2P', monospace; background:#00e676; color:#000; border:3px solid #fff; padding:13px 20px; font-size:12px; cursor:pointer; margin-right:125px; box-shadow: 4px 4px 0px #000;">¡SÍ!</button>
-            <button id="btnNo" onmouseover="mover()" ontouchstart="mover()" style="font-family:'Press Start 2P', monospace; background:#ff2a6d; color:#fff; border:3px solid #fff; padding:13px 20px; font-size:12px; position:absolute; left:58%; top:135px; transition:0.1s; cursor:pointer;">NO</button>
-            
-            <p id="msg" style="color:#ffd700; font-size:12px; margin-top:26px; line-height:1.6; text-shadow: 2px 2px #ff2a6d;"></p>
+            col_cf1, col_cf2 = st.columns(2)
+            with col_cf1:
+                btn_guardar_colabs = st.form_submit_button("Guardar Colaboradores", use_container_width=True)
+            with col_cf2:
+                btn_mas_colab = st.form_submit_button("Agregar más", use_container_width=True)
+
+            if btn_mas_colab:
+                st.session_state.num_campos_colab += 2
+                st.rerun()
+
+            if btn_guardar_colabs:
+                nombres_limpios = [c.strip().upper() for c in colab_inputs if c.strip()]
+                estado_global["colaboradores"] = nombres_limpios
+                config_guardada["colaboradores"] = nombres_limpios
+                guardar_configuracion_sistema(config_guardada)
+                disparar_sync(guardar_disco=False)
+                st.toast("Guardado")
+                st.rerun()
+
+        st.markdown("---")
+
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+                <h4 style="margin: 0; font-size: 14px; font-weight: 800; color: #ffffff;">DISEÑO DE CUADRÍCULA</h4>
+            </div>
+        """, unsafe_allow_html=True)
+        
+        with st.form("form_config_columnas"):
+            nuevo_num_cols = st.selectbox("Columnas de productos:", options=[3, 4, 5, 6], index=[3, 4, 5, 6].index(estado_global["num_columnas"]) if estado_global["num_columnas"] in [3, 4, 5, 6] else 2)
+            btn_guardar_cols = st.form_submit_button("Guardar Columnas", use_container_width=True)
+            if btn_guardar_cols:
+                estado_global["num_columnas"] = int(nuevo_num_cols)
+                config_guardada["num_columnas"] = int(nuevo_num_cols)
+                guardar_configuracion_sistema(config_guardada)
+                disparar_sync(guardar_disco=False)
+                st.toast("Actualizado")
+                st.rerun()
+
+        st.markdown("---")
+
+        # CANDADO HERMÉTICO Y FILTRO MANUAL DE FECHA Y HORA
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                <h4 style="margin: 0; font-size: 14px; font-weight: 800; color: #ffffff;">CANDADO Y FILTRO DE FECHA / HORA</h4>
+            </div>
+            <p style="color: #9ca3af; font-size: 11px; margin-bottom: 8px;">Bloquea herméticamente cualquier pedido anterior a la fecha y hora configuradas (Hora México).</p>
+        """, unsafe_allow_html=True)
+
+        corte_actual_mx = estado_global["hora_corte_utc"].astimezone(TZ_MEXICO)
+        estado_candado_txt = "SELLADO (ESTRICTO)" if estado_global.get("candado_corte_activo") else "DESDE INICIO DEL DÍA"
+        st.markdown(f"""
+            <div style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(251, 191, 36, 0.4); border-radius: 9px; padding: 8px 12px; margin-bottom: 10px; font-size: 11.5px; font-weight: 800; color: #fcd34d;">
+                ESTADO DEL CANDADO: {estado_candado_txt} · RECIBIENDO PEDIDOS POSTERIORES A: {corte_actual_mx.strftime('%d/%m/%Y %I:%M:%S %p')}
+            </div>
+        """, unsafe_allow_html=True)
+
+        with st.form("form_filtro_fecha_hora_corte"):
+            col_fh1, col_fh2 = st.columns(2)
+            with col_fh1:
+                fecha_corte_input = st.date_input("Fecha mínima (México):", value=corte_actual_mx.date())
+            with col_fh2:
+                hora_corte_input = st.time_input("Hora mínima (México):", value=corte_actual_mx.time().replace(microsecond=0))
+
+            limpiar_al_aplicar = st.checkbox("Limpiar también el tablero y los tickets actuales al sellar", value=False)
+            btn_sellar_filtro_fh = st.form_submit_button("SELLAR CANDADO CON ESTA FECHA Y HORA", use_container_width=True)
+
+            if btn_sellar_filtro_fh:
+                dt_mx_nuevo = datetime.combine(fecha_corte_input, hora_corte_input).replace(tzinfo=TZ_MEXICO)
+                aplicar_corte_hermetico(dt_mx_nuevo.astimezone(timezone.utc), limpiar_contenido=limpiar_al_aplicar)
+                st.toast(f"Candado sellado desde {dt_mx_nuevo.strftime('%d/%m/%Y %I:%M %p')}")
+                st.rerun()
+
+        col_res1, col_res2 = st.columns(2)
+        with col_res1:
+            if st.button("Limpiar tablero (Ahora)", use_container_width=True):
+                borrar_todo()
+                st.rerun()
+        with col_res2:
+            if st.button("Restaurar Respaldo", use_container_width=True):
+                restaurar_estado()
+                st.rerun()
+
+    # ==========================================
+    # SECCIÓN 3: TABLERO DE PRODUCCIÓN
+    # ==========================================
+    else:
+        if conteo_productos and piezas_pendientes == 0 and not estado_global["descartar_celebracion"]:
+            st.markdown(f"""
+                <div class="full-screen-celebracion">
+                    <img src="{LOGO_URL}" class="img-celebracion-logo" style="height: 65px; width: auto; filter: drop-shadow(0 3px 10px rgba(255, 149, 0, 0.6));" alt="Logo">
+                    <h2 style="color: #ff9500; font-weight: 800; font-size: 20px; text-transform: uppercase; margin-bottom: 4px;">PRODUCCIÓN FINALIZADA</h2>
+                    <p style="color: #9ca3af; font-weight: 700; font-size: 12px; margin-bottom: 10px;">Se han completado todos los pedidos pendientes.</p>
+                </div>
+            """, unsafe_allow_html=True)
+
+            if st.button("REVISAR PENDIENTES", use_container_width=True, type="primary", key="btn_pantalla_completa_cerrar"):
+                estado_global["descartar_celebracion"] = True
+                disparar_sync()
+                st.rerun()
+
+        else:
+            if conteo_productos:
+                activos = []
+                completados = []
+
+                for prod, cant_total in conteo_productos.items():
+                    if prod in estado_global["completados"]:
+                        completados.append((prod, cant_total))
+                    else:
+                        activos.append((prod, cant_total))
+
+                def clave_ordenamiento(item):
+                    producto, _ = item
+                    es_urgente = producto in urgentes_activos
+                    prioridad = 0 if es_urgente else 1
+                    return (prioridad, normalizar_texto_orden(producto))
+
+                activos.sort(key=clave_ordenamiento)
+                completados.sort(key=lambda x: normalizar_texto_orden(x[0]))
+
+                num_cols_grid = estado_global.get("num_columnas", 5)
+
+                def renderizar_lista_productos(lista):
+                    for i in range(0, len(lista), num_cols_grid):
+                        grupo = lista[i:i+num_cols_grid]
+                        cols = st.columns(num_cols_grid)
+
+                        for idx, (producto, cant_total) in enumerate(grupo):
+                            with cols[idx]:
+                                es_completado = producto in estado_global["completados"]
+                                es_infinito = producto in infinitos_activos
+                                es_urgente = producto in urgentes_activos
+                                colab_asignado = estado_global["asignaciones_productos"].get(producto)
+
+                                tiempo_creacion = estado_global["tiempos_creacion_manual"].get(producto, 0)
+                                es_nuevo_azul = (ahora_epoch - tiempo_creacion < 30) and not es_completado
+
+                                if es_infinito:
+                                    valor_mostrar = "∞"
+                                else:
+                                    cant_base = estado_global["cantidades_al_completar"].get(producto, 0)
+                                    cant_mostrar = cant_total if es_completado else (cant_total - cant_base)
+                                    valor_mostrar = str(cant_mostrar)
+
+                                if es_nuevo_azul:
+                                    clase_css = "card-master-nuevo-azul anim-azul-nuevo"
+                                    texto_estado = "NUEVO"
+                                    html_flama = ''
+                                elif es_urgente and not es_completado:
+                                    clase_css = "card-master-urgente"
+                                    texto_estado = "TERMINAR"
+                                    html_flama = '🔥 '
+                                elif colab_asignado and not es_completado:
+                                    clase_css = "card-master-asignado"
+                                    texto_estado = "TERMINAR"
+                                    html_flama = ''
+                                elif es_completado:
+                                    clase_css = "card-master-completado"
+                                    texto_estado = "REVISAR"
+                                    html_flama = ''
+                                else:
+                                    clase_css = "card-master-pendiente"
+                                    texto_estado = "PENDIENTE"
+                                    html_flama = ''
+
+                                html_badge_colab = f'<div class="colab-asignado-txt">{colab_asignado}</div>' if colab_asignado else ''
+
+                                st.markdown(f"""
+                                    <div class="card-master-container {clase_css}">
+                                        <div class="card-content-top">
+                                            <div class="card-master-title" title="{producto}">{html_flama}{producto}</div>
+                                            <div class="card-master-num">{valor_mostrar}</div>
+                                        </div>
+                                        {html_badge_colab}
+                                    </div>
+                                """, unsafe_allow_html=True)
+
+                                col_f1, col_f2 = st.columns([0.46, 0.54], gap="small")
+                                with col_f1:
+                                    if st.button(texto_estado, key=f"tarjeta_btn_{producto}", use_container_width=True):
+                                        alternar_estado(producto, cant_total)
+                                        st.rerun()
+
+                                with col_f2:
+                                    lista_colabs = ["NINGUNO"] + estado_global["colaboradores"]
+                                    index_actual = 0
+                                    if colab_asignado and colab_asignado in lista_colabs:
+                                        index_actual = lista_colabs.index(colab_asignado)
+
+                                    st.selectbox(
+                                        f"Asignar {producto}",
+                                        options=lista_colabs,
+                                        index=index_actual,
+                                        key=f"select_asignar_{producto}",
+                                        label_visibility="collapsed",
+                                        on_change=asignar_colaborador_callback,
+                                        args=(producto,)
+                                    )
+
+                if activos:
+                    renderizar_lista_productos(activos)
+
+                if completados:
+                    st.markdown("""
+                        <div class="divider-completados">
+                            <span>PRODUCTOS TERMINADOS</span>
+                        </div>
+                    """, unsafe_allow_html=True)
+                    renderizar_lista_productos(completados)
+
+            else:
+                st.info("No hay pedidos registrados en este periodo.")
+
+    st.markdown(f"""
+        <div class="footer-sutil">
+            PROCESADAS HOY: <span>{piezas_completadas}</span> DE <span>{piezas_totales}</span> PIEZAS
         </div>
-    </div>
+    """, unsafe_allow_html=True)
 
-    <script>
-        function mover() {{
-            const btn = document.getElementById('btnNo');
-            btn.style.left = Math.floor(Math.random() * 65 + 5) + '%';
-            btn.style.top = Math.floor(Math.random() * 170 + 85) + 'px';
-        }}
-
-        function tocarFanfarria() {{
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            const ctx = new AudioCtx();
-            const now = ctx.currentTime;
-            const notas = [
-                [392.00, 0.00, 0.12],
-                [523.25, 0.13, 0.12],
-                [659.25, 0.26, 0.12],
-                [783.99, 0.39, 0.25],
-                [659.25, 0.68, 0.15],
-                [783.99, 0.86, 0.65],
-                [1046.50, 1.55, 0.80]
-            ];
-            notas.forEach(([freq, start, dur]) => {{
-                const osc = ctx.createOscillator();
-                const gain = ctx.createGain();
-                osc.type = 'square';
-                osc.frequency.value = freq;
-                gain.gain.setValueAtTime(0.09, now + start);
-                gain.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
-                osc.connect(gain);
-                gain.connect(ctx.destination);
-                osc.start(now + start);
-                osc.stop(now + start + dur);
-            }});
-        }}
-
-        const fwCanvas = document.getElementById('fireworksCanvas');
-        const fctx = fwCanvas.getContext('2d');
-        let particulas = [];
-        let celebrando = false;
-
-        function crearExplosion(x, y) {{
-            const colores = ['#ff2a6d', '#05d9e8', '#00e676', '#ffd700', '#ffffff', '#ff7700'];
-            for (let i = 0; i < 45; i++) {{
-                const angulo = Math.random() * Math.PI * 2;
-                const velocidad = Math.random() * 4.5 + 1.5;
-                particulas.push({{
-                    x: x,
-                    y: y,
-                    vx: Math.cos(angulo) * velocidad,
-                    vy: Math.sin(angulo) * velocidad,
-                    alpha: 1,
-                    color: colores[Math.floor(Math.random() * colores.length)],
-                    size: Math.random() * 4 + 2
-                }});
-            }}
-        }}
-
-        function animarFuegos() {{
-            if (!celebrando) return;
-            fctx.clearRect(0, 0, fwCanvas.width, fwCanvas.height);
-            particulas.forEach((p, index) => {{
-                p.x += p.vx;
-                p.y += p.vy;
-                p.vy += 0.06;
-                p.alpha -= 0.015;
-                if (p.alpha <= 0) {{
-                    particulas.splice(index, 1);
-                }} else {{
-                    fctx.globalAlpha = p.alpha;
-                    fctx.fillStyle = p.color;
-                    fctx.fillRect(p.x, p.y, p.size, p.size);
-                }}
-            }});
-            fctx.globalAlpha = 1;
-            requestAnimationFrame(animarFuegos);
-        }}
-
-        function aceptar() {{
-            document.getElementById('btnNo').style.display = 'none';
-            document.getElementById('msg').innerHTML = '🎆🌲 ¡NOS VAMOS A HONEY! 🌲🎆<br><span style="font-size:10px; color:#05d9e8;">AVENTURA DESBLOQUEADA</span>';
-            tocarFanfarria();
-            if (!celebrando) {{
-                celebrando = true;
-                animarFuegos();
-                crearExplosion(150, 110);
-                crearExplosion(410, 95);
-                setInterval(() => {{
-                    crearExplosion(Math.random() * 440 + 60, Math.random() * 160 + 35);
-                }}, 650);
-            }}
-        }}
-    </script>
-    """
-    components.html(html_pregunta, height=340)
+renderizar_aplicacion()
